@@ -96,6 +96,7 @@ Replicator::Replicator()
       platoonT0_(0),
       lifeSweepMs_(0) {
     peerCam_[0] = peerCam_[1] = peerCam_[2] = 0.0f;
+    for (u32 i = 0; i < MAX_PLAYERS; ++i) poolAckedBy_[i] = 0;
 }
 
 // ---- Phase 3: unified entity lifecycle ---------------------------------------
@@ -182,6 +183,10 @@ void Replicator::lifeSweep(GameWorld* gw, unsigned long now) {
 void Replicator::resetSession() {
     // Pointer caches (dangling after the swap) + everything keyed off them.
     targets_.clear();          // interp buffers + per-body drive state
+    // Per-sender clock mapping (v35). Protocol 56 reuses a departed player's id
+    // for the next joiner, whose send clock has a different base, so a stale
+    // offset would misplace every snapshot; it is re-learned from the next batch.
+    peerClock_.clear();
     drivenChars_.clear();
     drivenSeen_.clear();       // recently-driven grace (pointers dangle after swap)
     canonicalOf_.clear();      // capture-translation reverse map (same pointers)
@@ -281,6 +286,7 @@ void Replicator::resetSession() {
     // measured in.
     poolSeen_ = -1; poolSent_ = -1; poolSentMs_ = 0; poolTotal_ = -1;
     poolSeq_ = 0; poolAcked_ = 0;
+    for (u32 i = 0; i < MAX_PLAYERS; ++i) poolAckedBy_[i] = 0;
     poolPending_.clear();
     stealthPub_.clear();
     pinOwned_.clear();

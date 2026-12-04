@@ -2,6 +2,7 @@
 
 #include "Config.h"
 #include "OwnRanks.h"
+#include "../../netproto/Wire.h" // MAX_PLAYERS
 #include <cstdlib>
 #include <cstdio>
 #include <map>
@@ -254,6 +255,11 @@ void loadConfig(Config& c) {
     c.steamPeer = (unsigned long long)_strtoui64(
         envOr("KENSHICOOP_STEAM_PEER", fileOr(f, "steamPeer", "0").c_str()).c_str(), 0, 10);
     c.steamPing = (unsigned long long)_strtoui64(envOr("KENSHICOOP_STEAM_PING", "0").c_str(), 0, 10);
+    // Session size (protocol 56): 2 = the classic host + one join.
+    c.maxPlayers = (unsigned int)atoi(
+        envOr("KENSHICOOP_MAX_PLAYERS", fileOr(f, "maxPlayers", "2").c_str()).c_str());
+    if (c.maxPlayers < 2) c.maxPlayers = 2;
+    if (c.maxPlayers > MAX_PLAYERS) c.maxPlayers = MAX_PLAYERS;
 
     // In-game panel session control: opt-in legacy auto-start. Default OFF so a
     // panel-driven (env-free) install defers the session to the Connect button;
@@ -503,6 +509,12 @@ void reloadPeerFromFile(Config& c) {
     if (it != f.end() && !it->second.empty()) c.ip = it->second;
     it = f.find("port");
     if (it != f.end() && !it->second.empty()) c.port = std::atoi(it->second.c_str());
+    // Session size (protocol 56), unless pinned by KENSHICOOP_MAX_PLAYERS.
+    it = f.find("maxPlayers");
+    if (it != f.end() && !it->second.empty() && getenv("KENSHICOOP_MAX_PLAYERS") == 0) {
+        unsigned int n = (unsigned int)std::atoi(it->second.c_str());
+        c.maxPlayers = (n < 2) ? 2u : (n > MAX_PLAYERS ? MAX_PLAYERS : n);
+    }
 }
 
 } // namespace coop

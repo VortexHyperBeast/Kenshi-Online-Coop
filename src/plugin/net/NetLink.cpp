@@ -27,6 +27,11 @@ const enet_uint8 CH_UNRELIABLE = 1;  // entity batches / stealth / cam (newest s
 const enet_uint8 CH_BULK       = 2;  // coordinated save/load transfer (bulk reliable)
 const int        CH_COUNT      = 3;  // channels negotiated at host-create / connect
 
+// Disconnect reason the host sends when it refuses a join because the session
+// already has maxPlayers players (protocol 56). The join keeps retrying every 2 s
+// (a slot may free up) but says why once instead of failing silently.
+const enet_uint32 DISCONNECT_SESSION_FULL = 0x46554C4Cu; // 'FULL'
+
 // Net-thread diagnostics. OutputDebugStringA is thread-safe, and CoopLog guards
 // its FILE* with a lock, so both are safe to call off the main thread.
 void netLog(const char* msg) {
@@ -84,8 +89,10 @@ NetLink::NetLink()
       thread_(0), running_(0), stopFlag_(0), myId_(0),
       sendEpoch_(0),
       steamPeer_(0),
+      maxPlayers_(2), rosterKnown_(0), relayed_(0), fullNoted_(false),
       simDelayMs_(0), simJitterMs_(0), simLossPct_(0) {
     InitializeCriticalSection(&outCs_);
+    for (u32 i = 0; i < MAX_PLAYERS; ++i) joins_[i] = 0;
 }
 
 NetLink::~NetLink() {
@@ -274,7 +281,10 @@ void NetLink::queueSaveDone(const SaveDoneHeader& hdr, const u32* crcs,
 
 void NetLink::queueSaveAck(const SaveAckPacket& pkt) { pushLocked(outCs_, outSaveAck_, pkt); }
 
-void NetLink::queueLoadGo(const LoadGoPacket& pkt) { pushLocked(outCs_, outLoadGo_, pkt); }
+void NetLink::queueLoadGo(const LoadGoPacket& pkt, u32 targetMask) {
+    OutLoadGo o; o.pkt = pkt; o.targetMask = targetMask;
+    pushLocked(outCs_, outLoadGo_, o);
+}
 
 void NetLink::queueLoadReq(const LoadReqPacket& pkt) { pushLocked(outCs_, outLoadReq_, pkt); }
 
@@ -288,6 +298,134 @@ void NetLink::setNetSim(unsigned int delayMs, unsigned int jitterMs, unsigned in
 
 void NetLink::setSteamTransport(unsigned long long peerSteamId) {
     steamPeer_ = peerSteamId;
+}
+
+void NetLink::setMaxPlayers(unsigned int n) {
+    if (n < 2) n = 2;
+    if (n > MAX_PLAYERS) n = MAX_PLAYERS;
+    maxPlayers_ = n;
+}
+
+// ---- Player list (protocol 56), net thread only -----------------------------
+
+u32 NetLink::lowestFreeId() const {
+    for (u32 id = 1; id < maxPlayers_ && id < MAX_PLAYERS; ++id)
+        if (joins_[id] == 0) return id;
+    return 0; // full
+}
+
+// HOST: a player whose game crashed or whose link dropped stays "connected" on
+// our side until ENet times it out (5-30 s). Before protocol 56 the returning
+// player was simply admitted under a NEW id; with fixed slots it would instead
+// be refused (2-player: "full") or land in a different slot. So when a HELLO
+// arrives, an admitted join that has been completely silent for a while (live
+// joins send 20 Hz batches and ENet pings) is treated as that player's dead
+// connection and released without a leave edge, when the session is full or
+// the newcomer comes from the same IP. The newcomer then takes the slot back
+// and its fresh stream keeps driving the same squad.
+void NetLink::evictSilentFor(ENetPeer* newcomer) {
+    const enet_uint32 SILENT_MS = 3000;
+    const bool full = (lowestFreeId() == 0);
+    const enet_uint32 now = enet_time_get();
+    for (u32 id = 1; id < MAX_PLAYERS; ++id) {
+        ENetPeer* old = joins_[id];
+        if (old == 0 || old == newcomer) continue;
+        if ((enet_uint32)(now - old->lastReceiveTime) < SILENT_MS) continue; // wrap-safe
+        if (!full && old->address.host != newcomer->address.host) continue;
+        old->data = 0;
+        enet_peer_reset(old); // silent: no DISCONNECT event, no leave edge
+        joins_[id] = 0;
+        char b[96];
+        _snprintf(b, sizeof(b) - 1, "player id=%u was silent; slot released for a reconnect",
+                  (unsigned)id);
+        b[sizeof(b) - 1] = '\0';
+        netLog(b);
+        return;
+    }
+}
+
+// HOST: is there a slot for this newcomer (after releasing a dead one)?
+bool NetLink::slotFor(ENetPeer* newcomer) {
+    evictSilentFor(newcomer);
+    return lowestFreeId() != 0;
+}
+
+unsigned int NetLink::admittedJoins() const {
+    unsigned int n = 0;
+    for (u32 id = 1; id < MAX_PLAYERS; ++id) if (joins_[id] != 0) ++n;
+    return n;
+}
+
+// HOST: tell every admitted join who is present (host + all joins). Sent on
+// CH_RELIABLE after the WELCOME, so a new join always has its own id first.
+void NetLink::sendRoster() {
+    RosterPacket r;
+    std::memset(&r, 0, sizeof(r));
+    r.type = (u8)PKT_ROSTER;
+    r.ids[r.count++] = 0; // the host
+    for (u32 id = 1; id < MAX_PLAYERS; ++id)
+        if (joins_[id] != 0) r.ids[r.count++] = id;
+    for (u32 id = 1; id < MAX_PLAYERS; ++id) {
+        if (joins_[id] == 0) continue;
+        ENetPacket* out = enet_packet_create(&r, sizeof(r), ENET_PACKET_FLAG_RELIABLE);
+        enet_peer_send(joins_[id], CH_RELIABLE, out);
+    }
+    char b[96];
+    _snprintf(b, sizeof(b) - 1, "roster: %u player(s) present (max %u)",
+              (unsigned)r.count, maxPlayers_);
+    b[sizeof(b) - 1] = '\0';
+    netLog(b);
+}
+
+// HOST: forward a packet that join 'from' authored to every OTHER admitted join,
+// on the channel it arrived on and with the same reliability. A no-op with a
+// single join, so a 2-player session's traffic is unchanged.
+void NetLink::relayFromJoin(const ENetEvent& ev, u8 type) {
+    const u32 from = (u32)(size_t)ev.peer->data;
+    if (from == 0 || from >= MAX_PLAYERS || joins_[from] != ev.peer) return; // not admitted
+    if (!relayToOtherJoins(type)) return;
+    if (admittedJoins() < 2) return;
+    u32 author = 0;
+    if (!packetOwnerId(ev.packet->data, (unsigned)ev.packet->dataLength, &author)
+        || author != from) {
+        return; // only relay what the sender authored as itself
+    }
+    const enet_uint32 flags = ev.packet->flags &
+        (ENET_PACKET_FLAG_RELIABLE | ENET_PACKET_FLAG_UNSEQUENCED);
+    for (u32 id = 1; id < MAX_PLAYERS; ++id) {
+        ENetPeer* p = joins_[id];
+        if (p == 0 || id == from || p->state != ENET_PEER_STATE_CONNECTED) continue;
+        ENetPacket* out = enet_packet_create(ev.packet->data, ev.packet->dataLength, flags);
+        if (enet_peer_send(p, ev.channelID, out) != 0) enet_packet_destroy(out);
+        else ++relayed_;
+    }
+}
+
+// JOIN: diff the host's player list against the joins we already know and
+// raise connect/leave edges for the OTHER joins (the host's own edge comes from
+// the WELCOME / the disconnect, as before).
+void NetLink::applyRoster(const RosterPacket& r) {
+    const u32 self = (u32)myId_;
+    u32 now = 0;
+    for (u32 i = 0; i < r.count && i < MAX_PLAYERS; ++i) {
+        const u32 id = r.ids[i];
+        if (id == 0 || id == self || id >= MAX_PLAYERS) continue;
+        now |= (1u << id);
+    }
+    for (u32 id = 1; id < MAX_PLAYERS; ++id) {
+        const u32 bit = 1u << id;
+        char b[64];
+        if ((now & bit) && !(rosterKnown_ & bit)) {
+            if (inbound_) inbound_->pushConnect(id);
+            _snprintf(b, sizeof(b) - 1, "roster: player id=%u joined", (unsigned)id);
+            b[sizeof(b) - 1] = '\0'; netLog(b);
+        } else if (!(now & bit) && (rosterKnown_ & bit)) {
+            if (inbound_) inbound_->pushLeave(id);
+            _snprintf(b, sizeof(b) - 1, "roster: player id=%u left", (unsigned)id);
+            b[sizeof(b) - 1] = '\0'; netLog(b);
+        }
+    }
+    rosterKnown_ = now;
 }
 
 // Deliver one received entity to the game thread, applying the WAN sim if enabled.
@@ -399,7 +537,10 @@ void NetLink::threadLoop() {
         if (serverPeer_) serverPeer_->mtu = 1200;
     }
 
-    u32   nextId = 1;
+    for (u32 i = 0; i < MAX_PLAYERS; ++i) joins_[i] = 0;
+    rosterKnown_ = 0;
+    relayed_     = 0;
+    fullNoted_   = false;
     DWORD lastConnectAttempt = GetTickCount();
 
     // Wall-clock time-sync state (client only). The join pings every ~2 s; each
@@ -448,7 +589,10 @@ void NetLink::threadLoop() {
                     // reconnecting peer may resume at a lower epoch than the one
                     // we last saw); forget prior per-owner epochs so the new
                     // session's first batch is never mistaken for stale (v44).
-                    epochSeen_.clear();
+                    // Protocol 56: on the HOST a new connection must not wipe the
+                    // epochs of joins that are already playing; its own slot is
+                    // reset when its HELLO is admitted (and on its disconnect).
+                    if (!isHost_) epochSeen_.clear();
                     if (isHost_) {
                         // Wait for the client's HELLO before assigning an id, so
                         // a version mismatch is rejected before we admit it.
@@ -465,7 +609,12 @@ void NetLink::threadLoop() {
                 }
                 case ENET_EVENT_TYPE_RECEIVE: {
                     const u8 type = packetType(ev.packet->data, (unsigned)ev.packet->dataLength);
-                    if (isHost_ && type == PKT_HELLO) {
+                    // Protocol 56: forward join-authored state to the other
+                    // joins before the host consumes it itself.
+                    if (isHost_) relayFromJoin(ev, type);
+                    if (isHost_ && type == PKT_HELLO && ev.peer->data != 0) {
+                        netLog("duplicate HELLO from an admitted peer ignored");
+                    } else if (isHost_ && type == PKT_HELLO) {
                         HelloPacket h;
                         if (readPacket(ev.packet->data, (unsigned)ev.packet->dataLength, &h)) {
                             if (h.version != PROTOCOL_VERSION) {
@@ -476,18 +625,27 @@ void NetLink::threadLoop() {
                                 b[sizeof(b) - 1] = '\0';
                                 netErr(b);
                                 enet_peer_disconnect(ev.peer, 0);
+                            } else if (!slotFor(ev.peer)) {
+                                char b[96];
+                                _snprintf(b, sizeof(b) - 1,
+                                          "session full (%u players); rejecting join",
+                                          maxPlayers_);
+                                b[sizeof(b) - 1] = '\0';
+                                netErr(b);
+                                enet_peer_disconnect(ev.peer, DISCONNECT_SESSION_FULL);
                             } else {
-                                u32 id = nextId++;
-                                // TWO-PLAYER ASSUMPTION (step-6 guard): the sync model
-                                // is host + ONE join. Join-authored events/inventory/
-                                // conservation intents reach only the host and are NOT
-                                // relayed to other joins, and OWNER_ID_ALL sweeps assume
-                                // a single peer. A third player connects at the wire
-                                // level but will silently desync - fail loudly instead.
+                                // Protocol 56: lowest free slot, so a reconnecting
+                                // player normally gets their old id (and squad tab)
+                                // back. The host relays join-authored state to the
+                                // other joins (relayFromJoin); 3-4 player sessions
+                                // are still EXPERIMENTAL until verified in game.
+                                u32 id = lowestFreeId();
                                 if (id >= 2) {
-                                    netErr("3+ players unsupported: join-authored state is "
-                                           "not relayed peer-to-peer; expect desync");
+                                    netLog("3+ player session (experimental): relaying "
+                                           "join state between joins");
                                 }
+                                joins_[id] = ev.peer;
+                                epochSeen_.erase(id);
                                 ev.peer->data = (void*)(size_t)id;
                                 WelcomePacket w;
                                 w.type = (u8)PKT_WELCOME; w.version = PROTOCOL_VERSION; w.playerId = id;
@@ -501,6 +659,7 @@ void NetLink::threadLoop() {
                                 b[sizeof(b) - 1] = '\0';
                                 netLog(b);
                                 if (inbound_) inbound_->pushConnect(id);
+                                sendRoster();
                             }
                         }
                     } else if (!isHost_ && type == PKT_WELCOME) {
@@ -524,6 +683,10 @@ void NetLink::threadLoop() {
                                 if (inbound_) inbound_->pushConnect(0); // host id = 0
                             }
                         }
+                    } else if (!isHost_ && type == PKT_ROSTER) {
+                        RosterPacket rp;
+                        if (readPacket(ev.packet->data, (unsigned)ev.packet->dataLength, &rp))
+                            applyRoster(rp);
                     } else if (type == PKT_ENTITY_BATCH) {
                         const unsigned len = (unsigned)ev.packet->dataLength;
                         if (len >= sizeof(EntityBatchHeader) && inbound_) {
@@ -974,16 +1137,33 @@ void NetLink::threadLoop() {
                     break;
                 }
                 case ENET_EVENT_TYPE_DISCONNECT: {
-                    epochSeen_.clear(); // peer gone; its epoch sequence ends (v44)
                     if (isHost_) {
                         u32 id = (u32)(size_t)ev.peer->data;
                         ev.peer->data = 0;
-                        if (inbound_) inbound_->pushLeave(id);
-                        char b[64];
-                        _snprintf(b, sizeof(b) - 1, "peer disconnected id=%u", (unsigned)id);
+                        // Protocol 56: only an ADMITTED join produces a leave edge
+                        // (a refused or pre-HELLO connection never had an id, and
+                        // id 0 would read as "the host left"). Its slot frees up
+                        // and the remaining joins get the new roster.
+                        if (id != 0 && id < MAX_PLAYERS && joins_[id] == ev.peer) {
+                            joins_[id] = 0;
+                            epochSeen_.erase(id); // its epoch sequence ends (v44)
+                            if (inbound_) inbound_->pushLeave(id);
+                            sendRoster();
+                        }
+                        char b[96];
+                        _snprintf(b, sizeof(b) - 1, "peer disconnected id=%u (relayed %lu)",
+                                  (unsigned)id, relayed_);
                         b[sizeof(b) - 1] = '\0';
                         netLog(b);
                     } else {
+                        if (ev.data == DISCONNECT_SESSION_FULL) {
+                            if (!fullNoted_)
+                                netErr("host refused us: the session is full "
+                                       "(host's maxPlayers reached); retrying");
+                            fullNoted_ = true;
+                        }
+                        epochSeen_.clear(); // host gone; every epoch sequence ends (v44)
+                        rosterKnown_ = 0;   // OWNER_ID_ALL below sweeps every peer
                         serverPeer_ = 0;
                         if (inbound_) inbound_->pushLeave(OWNER_ID_ALL);
                         netLog("disconnected from host");
@@ -1784,7 +1964,7 @@ void NetLink::threadLoop() {
         // share CH_BULK with the save transfer they gate (a NACK's fallback
         // stream must stay ordered behind its GO), and off CH_RELIABLE so they
         // do not queue behind - or ahead of - live game events.
-        std::vector<LoadGoPacket>   loadGos;
+        std::vector<OutLoadGo>      loadGos;
         std::vector<LoadReqPacket>  loadReqs;
         std::vector<LoadNackPacket> loadNacks;
         EnterCriticalSection(&outCs_);
@@ -1793,7 +1973,17 @@ void NetLink::threadLoop() {
         loadNacks.swap(outLoadNack_);
         LeaveCriticalSection(&outCs_);
         for (size_t i = 0; i < loadGos.size(); ++i) {
-            ENetPacket* out = enet_packet_create(&loadGos[i], sizeof(LoadGoPacket),
+            if (isHost_ && loadGos[i].targetMask != 0) {
+                // Protocol 56: targeted GO (connect-push to the new player only).
+                for (u32 id = 1; id < MAX_PLAYERS; ++id) {
+                    if (!(loadGos[i].targetMask & (1u << id)) || joins_[id] == 0) continue;
+                    ENetPacket* one = enet_packet_create(&loadGos[i].pkt, sizeof(LoadGoPacket),
+                                                         ENET_PACKET_FLAG_RELIABLE);
+                    enet_peer_send(joins_[id], CH_BULK, one);
+                }
+                continue;
+            }
+            ENetPacket* out = enet_packet_create(&loadGos[i].pkt, sizeof(LoadGoPacket),
                                                  ENET_PACKET_FLAG_RELIABLE);
             if (isHost_) {
                 enet_host_broadcast(enetHost_, CH_BULK, out);

@@ -96,7 +96,7 @@ static void testSizes() {
     CHECK_EQ("sizeof(StealthPacket)",           sizeof(StealthPacket),           427);
     CHECK_EQ("sizeof(SpawnReqPacket)",          sizeof(SpawnReqPacket),          25);
     CHECK_EQ("sizeof(SpawnInfoPacket)",         sizeof(SpawnInfoPacket),         143);
-    CHECK_EQ("sizeof(MoneyPacket)",             sizeof(MoneyPacket),             13);
+    CHECK_EQ("sizeof(MoneyPacket)",             sizeof(MoneyPacket),             13 + 4 * MAX_PLAYERS); // v56: +ackSeqBy[]
     CHECK_EQ("sizeof(MoneyDeltaPacket)",        sizeof(MoneyDeltaPacket),        13);
     CHECK_EQ("sizeof(FactionPacket)",           sizeof(FactionPacket),           61);
     CHECK_EQ("sizeof(TimePacket)",              sizeof(TimePacket),              17);
@@ -310,8 +310,11 @@ static void testSizes() {
     CHECK_EQ("EVT_SQUAD_MOVE id", (int)EVT_SQUAD_MOVE, 11);
     CHECK("EVT_SQUAD_MOVE distinct", EVT_SQUAD_MOVE != EVT_RECRUIT &&
           EVT_SQUAD_MOVE != EVT_NONE && EVT_SQUAD_MOVE != EVT_EXIT_FURNITURE);
-    CHECK_EQ("PROTOCOL_VERSION (v55: runtime-fixture identity)",
-             (int)PROTOCOL_VERSION, 55);
+    CHECK_EQ("PROTOCOL_VERSION (v56: player list + host relay)",
+             (int)PROTOCOL_VERSION, 56);
+    CHECK_EQ("sizeof(RosterPacket)", sizeof(RosterPacket), 2 + 4 * MAX_PLAYERS);
+    CHECK_EQ("MAX_PLAYERS", MAX_PLAYERS, 4);
+    CHECK_EQ("PKT_ROSTER id", (int)PKT_ROSTER, 49);
 
     // Protocol 52: the shared money pool. The two players spend from ONE wallet,
     // so the join reports CHANGES and the host the authoritative TOTAL - swap
@@ -327,6 +330,8 @@ static void testSizes() {
         MoneyDeltaPacket d; std::memset(&d, 0, sizeof(d));
         d.type = (u8)PKT_MONEY_DELTA; d.seq = 8u; d.delta = -250;
         CHECK("pool total carries ack", total.ackSeq == 7u && total.money == 4000);
+        total.ackSeqBy[2] = 3u; // v56: the 3rd player's ack is separate from player 1's
+        CHECK("pool total carries a per-player ack", total.ackSeqBy[2] == 3u && total.ackSeq == 7u);
         CHECK("pool delta is signed", d.delta < 0 && d.seq == 8u);
     }
 
@@ -495,6 +500,7 @@ static void testRoundTrips() {
     roundTrip<ResearchPacket>("ResearchPacket", (u8)PKT_RESEARCH);
     roundTrip<DeedPacket>("DeedPacket", (u8)PKT_DEED);
     roundTrip<FixturePacket>("FixturePacket", (u8)PKT_FIXTURE);
+    roundTrip<RosterPacket>("RosterPacket", (u8)PKT_ROSTER);
     roundTrip<CellClaimPacket>("CellClaimPacket", (u8)PKT_CELL_CLAIM);
     roundTrip<InvXferAckPacket>("InvXferAckPacket", (u8)PKT_INV_XFER_ACK);
 
@@ -1124,6 +1130,76 @@ static void testOwnRanks() {
         fromEnv = parseRankList("", r);
         resolveOwnRanks(r, false, fromEnv);       // no env -> JOIN default {1}
         CHECK("empty env -> JOIN default {1}", !fromEnv && ranksAre(r, 1, -1));
+    }
+}
+
+// ---- 6b. 3-4 player support (protocol 56) ---------------------------------------
+// The host relays join-authored packets to the other joins. The table decides
+// which ones: world state a join authors is relayed; requests addressed to the
+// host, the handshake/clock probes, and host-authoritative types never are.
+// packetOwnerId is the anti-spoof check (relay only what the sender authored as
+// itself), so its offset per packet shape is pinned here too.
+
+static void testMultiplayer() {
+    std::printf("== 3-4 players: relay policy, author id, per-player squad tab ==\n");
+    // Relayed: everything a join authors as its own world state.
+    const u8 relayed[] = {
+        PKT_ENTITY_BATCH, PKT_EVENT, PKT_INV_SNAPSHOT, PKT_WORLD_ITEM, PKT_WORLD_ITEM_REMOVE,
+        PKT_WORLD_DROP, PKT_WORLD_PICKUP, PKT_MEDICAL, PKT_TREATMENT, PKT_STATS,
+        PKT_FACTION, PKT_DOOR, PKT_BUILD_PLACE, PKT_BUILD_STATE, PKT_BUILD_DOOR,
+        PKT_BUILD_REMOVE, PKT_INV_XFER, PKT_CAM_HINT, PKT_WORLD_ITEM_CLAIM,
+        PKT_CELL_CLAIM, PKT_INV_XFER_ACK, PKT_DEED, PKT_FIXTURE };
+    bool allRelayed = true;
+    for (unsigned i = 0; i < sizeof(relayed); ++i)
+        if (!relayToOtherJoins(relayed[i])) { allRelayed = false;
+            std::printf("    not relayed: type %u\n", (unsigned)relayed[i]); }
+    CHECK("join-authored world state is relayed", allRelayed);
+    // Never relayed.
+    const u8 kept[] = {
+        0, PKT_HELLO, PKT_WELCOME, PKT_LEAVE, PKT_ROSTER, PKT_TIME_PING, PKT_TIME_PONG,
+        PKT_SPEED_REQ, PKT_SPAWN_REQ, PKT_SAVE_REQ, PKT_SAVE_ACK, PKT_LOAD_REQ,
+        PKT_LOAD_NACK, PKT_COMBAT_HIT, PKT_MONEY_DELTA, PKT_SPEED_SET, PKT_STEALTH,
+        PKT_SPAWN_INFO, PKT_MONEY, PKT_TIME, PKT_PROD, PKT_NPC_CENSUS, PKT_RESEARCH,
+        PKT_SAVE_BEGIN, PKT_SAVE_FILE, PKT_SAVE_DONE, PKT_LOAD_GO };
+    bool noneRelayed = true;
+    for (unsigned i = 0; i < sizeof(kept); ++i)
+        if (relayToOtherJoins(kept[i])) { noneRelayed = false;
+            std::printf("    wrongly relayed: type %u\n", (unsigned)kept[i]); }
+    CHECK("host-addressed / host-authored / handshake types are not relayed", noneRelayed);
+    // Every packet type is classified (relayed + kept covers 1..PKT_ROSTER).
+    CHECK_EQ("every packet type classified", sizeof(relayed) + sizeof(kept) - 1, (unsigned)PKT_ROSTER);
+
+    // Author id: offset 1 for the common shape, offset 2 for EventPacket.
+    {
+        EventPacket ev; std::memset(&ev, 0, sizeof(ev));
+        ev.type = (u8)PKT_EVENT; ev.event = 7; ev.ownerId = 3;
+        u32 id = 99;
+        CHECK("EventPacket author id readable", packetOwnerId(&ev, sizeof(ev), &id));
+        CHECK_EQ("EventPacket author id (offset 2)", id, 3);
+        EntityBatchHeader eb; std::memset(&eb, 0, sizeof(eb));
+        eb.type = (u8)PKT_ENTITY_BATCH; eb.ownerId = 2;
+        CHECK("EntityBatchHeader author id readable", packetOwnerId(&eb, sizeof(eb), &id));
+        CHECK_EQ("EntityBatchHeader author id (offset 1)", id, 2);
+        InvXferAckPacket xa; std::memset(&xa, 0, sizeof(xa));
+        xa.type = (u8)PKT_INV_XFER_ACK; xa.ownerId = 1; xa.xferOwnerId = 2;
+        CHECK("InvXferAck author is the ACK sender, not the intent owner",
+              packetOwnerId(&xa, sizeof(xa), &id) && id == 1);
+        unsigned char tiny[3] = { (unsigned char)PKT_CAM_HINT, 1, 0 };
+        CHECK("truncated packet has no author id", !packetOwnerId(tiny, sizeof(tiny), &id));
+    }
+
+    // Squad tab per player: join N owns tab {N}; unknown/out-of-range ids fall
+    // back to the classic {1}; the host is always {0}; env overrides still win.
+    {
+        std::set<unsigned int> r;
+        resolveOwnRanks(r, false, false, 2); CHECK("3rd player (id 2) owns tab {2}", ranksAre(r, 2, -1));
+        resolveOwnRanks(r, false, false, 3); CHECK("4th player (id 3) owns tab {3}", ranksAre(r, 3, -1));
+        resolveOwnRanks(r, false, false, 1); CHECK("2nd player (id 1) owns tab {1}", ranksAre(r, 1, -1));
+        resolveOwnRanks(r, false, false, 0); CHECK("pre-WELCOME id 0 -> {1}", ranksAre(r, 1, -1));
+        resolveOwnRanks(r, false, false, 9); CHECK("out-of-range id -> {1}", ranksAre(r, 1, -1));
+        resolveOwnRanks(r, true,  false, 2); CHECK("host stays {0} whatever the id", ranksAre(r, 0, -1));
+        r.clear(); r.insert(5u);
+        resolveOwnRanks(r, false, true, 2);  CHECK("env override kept for id 2", ranksAre(r, 5, -1));
     }
 }
 
@@ -1782,6 +1858,7 @@ int main() {
     testContentHash();
     testInterp();
     testOwnRanks();
+    testMultiplayer();
     testSteamIdParse();
     testWorkPoseMatch();
     testTaskClear();

@@ -1942,6 +1942,9 @@ private:
     int  poolTotal_;
     u32  poolSeq_;
     u32  poolAcked_;
+    // Host (protocol 56): highest delta seq folded per join, by player id.
+    // poolAckedBy_[1] mirrors poolAcked_ for the 2-player wire field.
+    u32  poolAckedBy_[MAX_PLAYERS];
     std::deque<PoolDelta> poolPending_;
     bool moneySync_;
     // Protocol 24 faction-relation sync state, per faction sid.

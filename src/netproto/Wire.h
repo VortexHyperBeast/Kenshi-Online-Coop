@@ -25,7 +25,13 @@ typedef double         f64;
 // this header stays a definition file. When you bump PROTOCOL_VERSION, add the
 // matching entry at the bottom of that doc. The version is checked at handshake
 // and a mismatch is rejected (no back-compat).
-const u16 PROTOCOL_VERSION = 55;
+const u16 PROTOCOL_VERSION = 56;
+
+// Player-count ceiling (protocol 56). Player ids are 0 (host) and 1..MAX_PLAYERS-1
+// (joins), assigned lowest-free by the host. The RUNTIME limit is Config::maxPlayers
+// (default 2 until 3-4 player sessions are verified in game); this is only the
+// hard wire/array bound.
+const u32 MAX_PLAYERS = 4;
 
 // Packet type tags (first byte of every packet).
 enum PacketType {
@@ -76,7 +82,8 @@ enum PacketType {
     PKT_INV_XFER_ACK     = 45,// RELIABLE transfer verdict (protocol 50); InvXferAckPacket
     PKT_MONEY_DELTA      = 46,// RELIABLE join money-pool delta (join -> host, protocol 52); MoneyDeltaPacket
     PKT_DEED             = 47,// RELIABLE property-ownership row (protocol 54); DeedPacket
-    PKT_FIXTURE          = 48 // RELIABLE runtime-fixture identity row (protocol 55); FixturePacket
+    PKT_FIXTURE          = 48,// RELIABLE runtime-fixture identity row (protocol 55); FixturePacket
+    PKT_ROSTER           = 49 // RELIABLE present-player list (host -> joins, protocol 56); RosterPacket
 };
 
 // One-shot transition events carried on the RELIABLE channel. Continuous state
@@ -990,7 +997,13 @@ struct MoneyPacket {
     u8  type;    // = PKT_MONEY
     u32 ownerId; // network player id of the sender (the host)
     u32 ackSeq;  // highest MoneyDeltaPacket.seq folded into this total (0 = none)
+                 // from player id 1 (kept as its own field: the 2-player layout)
     int money;   // the authoritative shared pool
+    // Protocol 56: the same ack for every join, indexed by player id (index 0,
+    // the host, unused; index 1 == ackSeq). Each join has its own delta
+    // sequence, so one shared ack would make the host drop the 2nd join's
+    // deltas as "already folded" and the joins re-apply each other's acks.
+    u32 ackSeqBy[MAX_PLAYERS];
 };
 
 // Join -> host: one signed change the join's LOCAL economy already applied
@@ -1579,7 +1592,59 @@ struct TimePongPacket {
     u32 responderWallMs; // host's wallClockMs() at echo
 };
 
+// Present-player list (protocol 56, host -> every join, reliable). Sent whenever
+// a join is admitted or leaves. A join diffs it against the ids it already knows
+// and raises connect/leave edges for the OTHER joins, so each client learns about
+// every player, not just the host. ids[0..count) are the admitted player ids,
+// including the host (0) and the receiving join itself.
+struct RosterPacket {
+    u8  type;              // = PKT_ROSTER
+    u8  count;             // valid entries in ids (1..MAX_PLAYERS)
+    u32 ids[MAX_PLAYERS];
+};
+
 #pragma pack(pop)
+
+// Host relay policy (protocol 56). When the host receives a packet from join A,
+// should it forward the same bytes to the other joins B, C...? Every packet
+// carries its author's ownerId, so a forwarded packet reads to B exactly as if A
+// had sent it directly. Requests addressed to the HOST (save/load/speed/spawn/
+// money arbitration, damage reports, clock probes) and the handshake must NOT be
+// forwarded: the joins have no consumer for them. Everything else a join can
+// author is world state the other joins need to see. Host-authored types are
+// listed too so a misbehaving join cannot impersonate the host through the relay.
+// Pure function so prototest can pin the table.
+inline bool relayToOtherJoins(u8 type) {
+    switch (type) {
+        // handshake / roster / clock sync: point-to-point with the host
+        case PKT_HELLO: case PKT_WELCOME: case PKT_LEAVE: case PKT_ROSTER:
+        case PKT_TIME_PING: case PKT_TIME_PONG:
+        // join -> host requests (the host arbitrates and answers by broadcast)
+        case PKT_SPEED_REQ: case PKT_SPAWN_REQ: case PKT_SAVE_REQ: case PKT_SAVE_ACK:
+        case PKT_LOAD_REQ: case PKT_LOAD_NACK: case PKT_COMBAT_HIT: case PKT_MONEY_DELTA:
+        // host-authoritative types: only the host may send these
+        case PKT_SPEED_SET: case PKT_STEALTH: case PKT_SPAWN_INFO: case PKT_MONEY:
+        case PKT_TIME: case PKT_PROD: case PKT_NPC_CENSUS: case PKT_RESEARCH:
+        case PKT_SAVE_BEGIN: case PKT_SAVE_FILE: case PKT_SAVE_DONE: case PKT_LOAD_GO:
+            return false;
+        default:
+            return type != 0;
+    }
+}
+
+// Author id of a relayable packet (protocol 56). Every relayable type carries
+// its sender's ownerId as a u32 right after the type tag, except PKT_EVENT,
+// which has its EventType byte first. The host only relays a packet whose
+// author id matches the join that actually sent it, so one join cannot speak
+// for another (and a pre-WELCOME packet still stamped with id 0 is never
+// forwarded as if it came from the host).
+inline bool packetOwnerId(const void* data, unsigned int len, u32* out) {
+    if (data == 0 || out == 0 || len < 1) return false;
+    const unsigned int off = (*reinterpret_cast<const u8*>(data) == PKT_EVENT) ? 2u : 1u;
+    if (len < off + 4u) return false;
+    memcpy(out, reinterpret_cast<const u8*>(data) + off, 4);
+    return true;
+}
 
 // Returns the packet type tag (first byte) of a received buffer, or 0 if empty.
 inline u8 packetType(const void* data, unsigned int len) {

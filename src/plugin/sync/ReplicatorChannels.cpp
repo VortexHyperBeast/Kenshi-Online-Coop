@@ -576,6 +576,7 @@ void Replicator::publishMoneyPool(const SyncContext& ctx) {
         pkt.ownerId = ownerId;
         pkt.ackSeq  = poolAcked_;
         pkt.money   = poolTotal_;
+        for (u32 i = 0; i < MAX_PLAYERS; ++i) pkt.ackSeqBy[i] = poolAckedBy_[i];
         net.queueMoney(pkt);
         if (changed) { // resends stay silent; the change is the signal
             char b[112];
@@ -626,7 +627,12 @@ void Replicator::applyMoneyPool(const SyncContext& ctx) {
         for (std::deque<InboundMoneyDelta>::iterator it = deltas.begin();
              it != deltas.end(); ++it) {
             const MoneyDeltaPacket& p = it->pkt;
-            if (p.seq <= poolAcked_) continue; // already folded (defensive)
+            // Protocol 56: each join has its own delta sequence. Id 0 can
+            // only be a join that has not had its WELCOME yet: the classic
+            // single join, slot 1 (the host never receives its own deltas).
+            const u32 who = (p.ownerId >= 1 && p.ownerId < MAX_PLAYERS) ? p.ownerId : 1u;
+            u32& acked = poolAckedBy_[who];
+            if (p.seq <= acked) continue; // already folded (defensive)
             if (poolTotal_ < 0) {              // no seed yet - adopt the wallet first
                 int cur = -1;
                 if (!engine::readPlayerWallet(gw, &cur) || cur < 0) return;
@@ -642,7 +648,8 @@ void Replicator::applyMoneyPool(const SyncContext& ctx) {
                 want = 0;
             }
             poolTotal_ = want;
-            poolAcked_ = p.seq;
+            acked = p.seq;
+            poolAcked_ = poolAckedBy_[1]; // the 2-player wire field
             moved = true;
             char b[144];
             _snprintf(b, sizeof(b) - 1, "[wallet] POOL FOLD seq=%u delta=%d t=%d",
@@ -670,6 +677,7 @@ void Replicator::applyMoneyPool(const SyncContext& ctx) {
         out.ownerId = ctx.localId;
         out.ackSeq  = poolAcked_;
         out.money   = poolTotal_;
+        for (u32 i = 0; i < MAX_PLAYERS; ++i) out.ackSeqBy[i] = poolAckedBy_[i];
         net.queueMoney(out);
         return;
     }
@@ -680,9 +688,12 @@ void Replicator::applyMoneyPool(const SyncContext& ctx) {
     if (totals.empty()) return;
     const MoneyPacket& p = totals.back().pkt;
     if (p.money < 0) return;
-    while (!poolPending_.empty() && poolPending_.front().seq <= p.ackSeq)
+    // Protocol 56: our own ack, by player id (== p.ackSeq for player 1).
+    const u32 myAck = (ctx.localId >= 1 && ctx.localId < MAX_PLAYERS)
+                    ? p.ackSeqBy[ctx.localId] : p.ackSeq;
+    while (!poolPending_.empty() && poolPending_.front().seq <= myAck)
         poolPending_.pop_front();
-    poolAcked_ = p.ackSeq;
+    poolAcked_ = myAck;
     int want = p.money;
     for (std::deque<PoolDelta>::iterator it = poolPending_.begin();
          it != poolPending_.end(); ++it)

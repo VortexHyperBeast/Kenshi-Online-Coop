@@ -187,7 +187,10 @@ public:
     // (load this save now, fingerprint attached); REQ join -> host (a
     // suppressed local load forwarded for arbitration); NACK join -> host
     // (copy missing/diverged - answer with a SaveXfer). All CH_RELIABLE.
-    void queueLoadGo(const LoadGoPacket& pkt);
+    // targetMask (protocol 56, host only): bit N set = send to player id N
+    // only; 0 = every join. The connect-push GO targets just the player(s) who
+    // joined, so the players already in the world are not forced to reload.
+    void queueLoadGo(const LoadGoPacket& pkt, u32 targetMask = 0);
     void queueLoadReq(const LoadReqPacket& pkt);
     void queueLoadNack(const LoadNackPacket& pkt);
 
@@ -203,6 +206,12 @@ public:
     // hooks installed on the net thread; MTU clamped to Steam's 1200-byte
     // unreliable ceiling). Must be called before startHost/startClient. 0 = UDP.
     void setSteamTransport(unsigned long long peerSteamId);
+
+    // Session size (protocol 56): total players including the host, clamped to
+    // [2, MAX_PLAYERS]. The host admits joins as ids 1..n-1 (lowest free id
+    // first, so a reconnecting player gets their old slot back) and refuses a
+    // HELLO once full. Must be called before startHost. Default 2.
+    void setMaxPlayers(unsigned int n);
 
     // MAIN thread: advance this peer's session epoch (protocol 44). Called on
     // every session-reset edge (coordinated world reload, connect/disconnect
@@ -237,6 +246,20 @@ private:
     // at every connection edge so a reconnecting peer restarting at epoch 0 is
     // never locked out.
     bool acceptEpoch(u32 ownerId, u32 epoch);
+
+    // Net-thread-only player list (protocol 56). HOST: joins_[id] is the admitted
+    // ENetPeer for player id (index 0 unused, the host is id 0). lowestFreeId()
+    // returns 0 when the session is full. sendRoster() tells every join who is
+    // present. relayFromJoin() forwards a join-authored packet to the other
+    // joins (see relayToOtherJoins in Wire.h). JOIN: applyRoster() turns the
+    // host's list into connect/leave edges for the other joins.
+    u32  lowestFreeId() const;
+    void evictSilentFor(ENetPeer* newcomer);
+    bool slotFor(ENetPeer* newcomer);
+    unsigned int admittedJoins() const;
+    void sendRoster();
+    void relayFromJoin(const ENetEvent& ev, u8 type);
+    void applyRoster(const RosterPacket& r);
 
     bool        isHost_;
     std::string ip_;
@@ -330,7 +353,8 @@ private:
     std::vector<OutSaveDone>     outSaveDone_;
     std::vector<SaveAckPacket>   outSaveAck_;
     // Reliable coordinated-load packets (protocol 32). Guarded by outCs_.
-    std::vector<LoadGoPacket>    outLoadGo_;
+    struct OutLoadGo { LoadGoPacket pkt; u32 targetMask; };
+    std::vector<OutLoadGo>       outLoadGo_;
     std::vector<LoadReqPacket>   outLoadReq_;
     std::vector<LoadNackPacket>  outLoadNack_;
 
@@ -352,6 +376,14 @@ private:
     // Steam P2P transport (set before launch; read-only on the net thread
     // thereafter). 0 = stock UDP transport.
     unsigned long long steamPeer_;
+
+    // Player list (protocol 56). maxPlayers_ is set before launch (read-only on
+    // the net thread). joins_ / rosterKnown_ / relayed_ are net-thread only.
+    unsigned int  maxPlayers_;
+    ENetPeer*     joins_[MAX_PLAYERS];
+    u32           rosterKnown_; // JOIN: bitmask of OTHER joins' ids we raised connects for
+    unsigned long relayed_;     // HOST: packets forwarded join -> other joins (diagnostics)
+    bool          fullNoted_;   // JOIN: already logged "session full" this run
 
     // WAN sim config (set before launch; read-only on the net thread thereafter).
     unsigned int  simDelayMs_;

@@ -586,6 +586,13 @@ struct Config {
     // a SteamID implicitly accepts its session - no Steam callback plumbing).
     unsigned long long steamPeer;
 
+    // Session size, host included (KENSHICOOP_MAX_PLAYERS / "maxPlayers" in
+    // coop_config.json), protocol 56. Clamped to [2, MAX_PLAYERS=4]. Default 2:
+    // 3-4 player sessions use the host relay and are EXPERIMENTAL until they
+    // are verified in game. Only the HOST's value matters (it admits joins and
+    // sizes the Steam lobby); each join is given its player id on WELCOME.
+    unsigned int  maxPlayers;
+
     // Steam reachability spike (KENSHICOOP_STEAM_PING=<steamid64>): ping/echo
     // that peer on P2P channel 1 every 2 s and log RTT + punch-vs-relay,
     // independent of the transport in use. 0 = off.

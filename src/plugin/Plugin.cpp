@@ -150,6 +150,9 @@ DWORD&       g_gameStartTick   = g_session.gameStartTick;
 bool&        g_autoLoadDone    = g_session.autoLoadDone;
 DWORD&       g_titleFirstTick  = g_session.titleFirstTick;
 bool&        g_peerPresent     = g_session.peerPresent;
+// Protocol 56: ids of the players currently present (host = 0). g_peerPresent
+// is "anyone else here", i.e. !g_presentPeers.empty(). Main thread only.
+std::set<coop::u32> g_presentPeers;
 std::string& g_savePending     = g_session.savePending;
 coop::u32&   g_saveReqId       = g_session.saveReqId;
 bool&        g_bootstrapArmed  = g_session.bootstrapArmed;
@@ -240,6 +243,7 @@ void warnIfNoPortraits(const std::string& name) {
 // clearing the maps - else a reconnect leaves orphaned duplicates or bakes them
 // into the next save. Falls back to a plain map reset if no world has ticked yet.
 void sessionResetForUi() {
+    g_presentPeers.clear();
     g_peerPresent = false;
     if (g_lastGw) g_repl.clearPeerReplicationState(g_lastGw);
     else          g_repl.resetSession();
@@ -265,7 +269,16 @@ void sessionResetForWorldReload() {
 // the host is already in-game (processNetEvents), or the host's gameplay
 // starting with a peer already connected (mainLoop_hook gameplay-start edge).
 // Host + saveSync + in-game are the caller's responsibility.
-void armConnectPush() {
+//
+// Protocol 56: 'joinId' is the player who just connected; the resulting LOAD_GO
+// goes to the newcomer(s) only, so players already in this world are not pulled
+// through a reload when a 3rd/4th player joins. joinId == OWNER_ID_ALL (the
+// gameplay-start edge) keeps the classic send-to-every-join behaviour.
+coop::u32 g_bootstrapTargets = 0;     // bitmask of player ids awaiting the push
+bool      g_bootstrapAll     = false; // some caller wanted every join
+void armConnectPush(coop::u32 joinId) {
+    if (joinId < coop::MAX_PLAYERS) g_bootstrapTargets |= (1u << joinId);
+    else                            g_bootstrapAll = true;
     char cur[64];
     cur[0] = '\0';
     coop::engine::saveInfo(cur, sizeof(cur), 0, 0);
@@ -293,13 +306,29 @@ void processNetEvents(GameWorld* gw) {
                   (unsigned)*it, (unsigned)g_net.localId());
         b[sizeof(b) - 1] = '\0';
         coopLog(b);
+        g_presentPeers.insert(*it);
+        // Protocol 56: a join learns its player id from the WELCOME (the host's
+        // connect edge, id 0). The 3rd/4th player owns squad tab {2}/{3}, not
+        // the {1} assumed at connect time, so re-resolve once the id is known.
+        if (!g_cfg.isHost && *it == 0 && !g_cfg.ownRanksFromEnv) {
+            std::set<unsigned int> want;
+            coop::resolveOwnRanks(want, false, false, g_net.localId());
+            if (want != g_cfg.ownRanks) {
+                g_cfg.ownRanks = want;
+                g_repl.setOwnRanks(g_cfg.ownRanks);
+                _snprintf(b, sizeof(b) - 1, "[coop] player id=%u owns squad tab %u",
+                          (unsigned)g_net.localId(), *want.begin());
+                b[sizeof(b) - 1] = '\0';
+                coopLog(b);
+            }
+        }
         // Connect-edge resync (protocol 30): re-announce placed buildings and
         // force an immediate resend pass across all change-gated channels, so
         // a late joiner / reconnector converges now instead of waiting out
         // per-channel safety resends (or never minting a pre-connect build).
         if (g_cfg.latejoinSync) g_repl.onPeerConnected(g_net, g_net.localId());
         else coopLog("[latejoin] connect edge seen, resync OFF (gate)");
-        g_peerPresent = true;
+        g_peerPresent = !g_presentPeers.empty();
         // Coordinated save (protocol 31): while connected under save-sync,
         // the JOIN never writes a save locally - the host's save is
         // authoritative and a local save press forwards as PKT_SAVE_REQ.
@@ -312,7 +341,7 @@ void processNetEvents(GameWorld* gw) {
         // host is NOT yet in-game (title/loading), the gameplay-start edge in
         // mainLoop_hook arms this instead - covers either connect ordering.
         if (g_cfg.isHost && g_cfg.saveSync && g_gameStarted)
-            armConnectPush();
+            armConnectPush(*it);
     }
     for (std::deque<coop::u32>::iterator it = leaves.begin(); it != leaves.end(); ++it) {
         char b[64];
@@ -323,9 +352,12 @@ void processNetEvents(GameWorld* gw) {
         // the departed peer's stream will never author its drop/exit edges -
         // release any carry or occupancy its driven copies still hold.
         if (gw && (g_cfg.carrySync || g_cfg.furnSync)) g_repl.sweepCarries(gw);
-        g_peerPresent = false;
+        // Protocol 56: another player may still be here (3-4 player sessions).
+        if (*it == coop::OWNER_ID_ALL) g_presentPeers.clear();
+        else                           g_presentPeers.erase(*it);
+        g_peerPresent = !g_presentPeers.empty();
         // Coordinated save: disconnected = solo again; local saves must work.
-        if (!g_cfg.isHost && g_cfg.saveSync) {
+        if (!g_cfg.isHost && g_cfg.saveSync && !g_peerPresent) {
             coop::engine::setSaveSuppress(false);
             coopLog("[save] JOIN save suppression OFF (peer left)");
         }
@@ -335,7 +367,9 @@ void processNetEvents(GameWorld* gw) {
     // (the engine will eventually reap them, and the next drive touches a freed
     // pointer - the "join crash -> host follow-on crash" chain). Despawn the
     // minted proxies and clear the peer maps, mirroring coopUiDisconnect(). Runs
-    // once per leave batch (we support a single peer).
+    // once per leave batch. With 3-4 players this also clears the proxies of
+    // the players who are STILL here (there is no per-owner clear yet); their
+    // live streams re-mint them within a second or so.
     if (!leaves.empty()) {
         g_repl.clearPeerReplicationState(gw);
         g_inbound.flushWorldState();
@@ -467,7 +501,9 @@ void driveSaveSync() {
                     go.loadId      = ++g_loadIdOut;
                     go.fingerprint = coop::savexfer::folderFingerprint(g_bootstrapName);
                     strncpy(go.name, g_bootstrapName.c_str(), sizeof(go.name) - 1);
-                    g_net.queueLoadGo(go);
+                    g_net.queueLoadGo(go, g_bootstrapAll ? 0u : g_bootstrapTargets);
+                    g_bootstrapTargets = 0;
+                    g_bootstrapAll     = false;
                     g_loadPumpArmTick = GetTickCount();
                     char b2[192];
                     _snprintf(b2, sizeof(b2) - 1,
@@ -1556,7 +1592,7 @@ void mainLoop_hook(GameWorld* gw, float dt) {
         // world yet). Now that gameplay is live, arm the connect-push so the
         // waiting join gets pulled into this world.
         if (g_cfg.isHost && g_cfg.saveSync && g_peerPresent)
-            armConnectPush();
+            armConnectPush(coop::OWNER_ID_ALL);
     }
 
     // Manual-validation helper (host only): KENSHICOOP_AUTORECRUIT=N seconds -
@@ -1802,8 +1838,18 @@ void startNetworking() {
         }
     }
 
+    // Session size (protocol 56). Only the host's value matters: it admits up to
+    // maxPlayers-1 joins and relays their state to each other.
+    g_net.setMaxPlayers(g_cfg.maxPlayers);
+    coop::steaminvite::setMaxMembers((int)g_cfg.maxPlayers);
+
     bool ok;
     if (g_cfg.isHost) {
+        char mb[96];
+        _snprintf(mb, sizeof(mb) - 1, "KenshiCoop: session size %u player(s)%s",
+                  g_cfg.maxPlayers, g_cfg.maxPlayers > 2 ? " (3-4 players: EXPERIMENTAL)" : "");
+        mb[sizeof(mb) - 1] = '\0';
+        coopLog(mb);
         coopLog("KenshiCoop: starting as HOST");
         ok = g_net.startHost(g_cfg.port, &g_inbound);
     } else {
@@ -2381,6 +2427,7 @@ __declspec(dllexport) void startPlugin() {
     if (!autoStart || g_cfg.transport == "steam" || g_cfg.steamPing != 0) {
         if (coop::steamp2p::init())
             coop::steaminvite::init(&coopUiConnect);
+        coop::steaminvite::setMaxMembers((int)g_cfg.maxPlayers); // protocol 56 lobby size
     }
 
     if (autoStart) {
