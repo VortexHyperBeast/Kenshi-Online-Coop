@@ -60,26 +60,41 @@ deltas, join clock reports) and host-authoritative types.
 | Join-to-join item transfers: every client answered, the first answer settled | Bystander joins still move their copy but only the host and the owner of an end answer | none |
 | Save-transfer ACKs | Diagnostics only (nothing waits on them); the log now says which player ACKed | none |
 
+## Full co-op audit (third commit on PR #1)
+
+See [COOP_COVERAGE.md](COOP_COVERAGE.md) for the system-by-system matrix,
+the known gaps (weather), and measured network load. Summary of the fixes:
+
+| Gap found | Fix | 2-player effect |
+|---|---|---|
+| Any leave destroyed every proxy and drive target, so the others watched the world re-spawn | `clearOwnerReplicationState`: clears only the leaver's proxies, targets, guards and votes when others remain | none (full clear as before) |
+| A join's own research unlock never reached the host | The join reports unlocks made after its baseline; the host applies and re-broadcasts | a join's research now reaches the host too |
+| Host uploaded every world NPC to every join | Per-join NPC filter (1200 u around that join's characters or camera; own squad always sent) | none (only when maxPlayers > 2) |
+| No way to see bandwidth in game | `[net] traffic` log line once a minute | log line only |
+| A player without a squad tab silently controlled nobody | `[squad] WARN` line at session start | log line only |
+
 ## Still to verify in game
 
-1. **Leave = full re-mint.** Any player leaving still clears every proxy (no
-   per-owner clear); the remaining players' streams re-mint them. Expect a
-   short hitch when someone leaves a 3-4 player game.
-2. **Performance** with 4 interest spheres and 3 joins' streams relayed by the
-   host (bandwidth on the host's upload roughly doubles per extra join).
+1. **Leaving a 3-4 player game** should no longer hitch the others (the
+   per-owner clear). Watch for `[leave] owner=N cleared ...` in the log.
+2. **Performance**: the host's `[net] traffic` line. Expect about 2 Mbit/s of
+   upload with 4 players in one place (see COOP_COVERAGE.md).
 3. **Host-authoritative world NPCs** (presence authority off) were the default
    before v0.47; joins far from the host may see NPCs around them driven from
    the host's copy. That is the trade made for a safe 3-4 player mode.
-4. **Regression harness** (`scripts/`) drives two clients; extend it to 3-4.
+4. **Research from a join**, and **NPCs near a join after splitting up and
+   regrouping** (the NPC filter).
+5. **Regression harness** (`scripts/`) drives two clients; extend it to 3-4.
 
 ## Tests
 
 * `tools/netlink_loopback/run.sh`: runs the real `NetLink` as host + 3 joins
   over UDP on localhost (Linux, no game). Checks ids, roster edges, relay,
   no-relay of host-addressed requests, spoofing, leave, slot reuse, session
-  full, and the 2-player default.
+  full, the 2-player default, and network load (2 vs 4 players, together vs
+  split up, with the per-join NPC filter).
 * `src/prototest`: wire sizes, the relay table, author-id offsets, per-player
   squad tabs, the per-player wallet ack, speed votes, clock brake, camera
-  hints, per-sender row guard.
+  hints, per-sender row guard, seq guard reset on rejoin, NPC filter anchors.
 * `tools/prototest_native/run.sh`: runs the pure prototest sections with gcc
   (no Windows needed).

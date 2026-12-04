@@ -671,6 +671,15 @@ public:
     // session re-censuses and re-mints from scratch.
     void clearPeerReplicationState(GameWorld* gw);
 
+    // Protocol 56 (3-4 players): one player left while others stay. Clears only
+    // what that player authored - minted proxies and world-item proxies minted
+    // from their replies, their drive targets, their per-sender seq guards and
+    // votes - and keeps every other player's proxies standing, so a leave no
+    // longer re-mints the whole world (the "everyone hitches when one player
+    // leaves" stall). Never called with two players: there the full
+    // clearPeerReplicationState still runs, unchanged.
+    void clearOwnerReplicationState(GameWorld* gw, u32 ownerId);
+
     // AFTER engine: sample + apply the interpolated pose for every tracked entity.
     void applyTargets(GameWorld* gw);
 
@@ -943,6 +952,10 @@ private:
         // accrued under sparse mid coverage - classed to the mid ledger
         // (like young-ring coverage snaps), not steady-state near tracking.
         unsigned long midSeenMs;
+        // Protocol 56: the player whose stream last wrote this entry (0xFFFFFFFF
+        // until the first sample). Lets a 3-4 player leave clear only the
+        // departed player's entries instead of every peer's.
+        u32 author;
         Driven() : fresh(false), haveActual(false), lx(0), ly(0), lz(0), parked(false),
                    haveDest(false), dx(0), dy(0), dz(0), walkHalted(false), walkStallF(0),
                    suppressed(false), lastSeenMs(0),
@@ -964,7 +977,7 @@ private:
                    restEnterMs(0), walkBranchPrev(false),
                    zeroF(0), activeF(0), advMs(0),
                    oracleActivePrev(false), oracleOnsetMs(0),
-                   prevInterpMode(-1), midSeenMs(0) {
+                   prevInterpMode(-1), midSeenMs(0), author(0xFFFFFFFFu) {
             chainOwner[0] = chainOwner[1] = chainOwner[2] = chainOwner[3] = chainOwner[4] = 0;
         }
     };
@@ -1776,6 +1789,9 @@ private:
         PeerClock() : offsetMs(0), have(false), lastCreepMs(0) {}
     };
     std::map<u32, PeerClock> peerClock_;
+    // Protocol 56: which player's SPAWN_INFO reply minted/adopted each proxy
+    // (proxyByKey_ key -> owner id), for clearOwnerReplicationState.
+    std::map<Key, u32> proxyAuthor_;
 
     // Anim-truth accumulators (the float-bug oracle): of the frames where the
     // body's actual position translated, how many reported a real walk state
@@ -2070,17 +2086,24 @@ private:
     // first-sight send + safety resend. JOIN: seqSeen = stale-row guard,
     // applied = the local startResearch landed (isKnown flipped) so resends
     // stop re-applying.
+    // JOIN (protocol 56): baseline = known at the join's first sample (the
+    // host's tree, from the shared save) and never reported back; a sid the
+    // join unlocks ITSELF afterwards (its own squad ran the bench) is sent to
+    // the host until the host's row for it comes back (applied).
     struct ResearchRow {
         unsigned long lastSendMs;
         u32  seqSeen;
         bool sent;
         bool applied;
-        ResearchRow() : lastSendMs(0), seqSeen(0), sent(false), applied(false) {}
+        bool baseline;
+        ResearchRow() : lastSendMs(0), seqSeen(0), sent(false), applied(false),
+                        baseline(false) {}
     };
     std::map<std::string, ResearchRow> researchRows_;
     u32           researchSeqOut_;
     unsigned long researchSampleMs_;
     bool          researchSync_;
+    bool          researchSeeded_; // join: first known-set sample taken (baseline)
     // Protocol 54 property-deed rows, keyed by the building's save-stable hand
     // (both clients loaded the same save, so the key resolves on both - the
     // door/furniture precedent, not the protocol-27 runtime-mint one).

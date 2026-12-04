@@ -218,6 +218,10 @@ void Replicator::publishOwned(GameWorld* gw, NetLink& net, u32 ownerId) {
             b[sizeof(b) - 1] = '\0'; coop::logLine(b);
         }
     }
+    // Protocol 56: buf[0..nSquadPub) is our own squad (sent to every player);
+    // everything appended below is world NPCs, which a 3-4 player host may
+    // filter per join (NetLink::setOwnedEntities).
+    const unsigned int nSquadPub = n;
     // Host also streams nearby world NPCs (host-authoritative world). The join leaves
     // streamNpcs_ off, so on the join this publishes ONLY its owned squad subset.
     // Under presence authority BOTH sides stream, so each must keep to the cells
@@ -447,7 +451,7 @@ void Replicator::publishOwned(GameWorld* gw, NetLink& net, u32 ownerId) {
             }
         }
     }
-    net.setOwnedEntities(ownerId, buf, n);
+    net.setOwnedEntities(ownerId, buf, n, nSquadPub);
 
     // Refresh the (sticky) attacker map from this tick's combat intents: a captured
     // entity with a combat-stance task carries its target in the subject fields, so it

@@ -411,12 +411,24 @@ void processNetEvents(GameWorld* gw) {
     // (the engine will eventually reap them, and the next drive touches a freed
     // pointer - the "join crash -> host follow-on crash" chain). Despawn the
     // minted proxies and clear the peer maps, mirroring coopUiDisconnect(). Runs
-    // once per leave batch. With 3-4 players this also clears the proxies of
-    // the players who are STILL here (there is no per-owner clear yet); their
-    // live streams re-mint them within a second or so.
+    // once per leave batch.
+    //
+    // Protocol 56: when nobody is left (every 2-player leave), or the HOST is
+    // the one gone, the full clear runs exactly as before. When one join leaves
+    // a 3-4 player game and others remain, only that player's state is cleared:
+    // everyone else's proxies, drive targets and queued reliable events stay,
+    // so the remaining players do not watch the world despawn and re-mint.
     if (!leaves.empty()) {
-        g_repl.clearPeerReplicationState(gw);
-        g_inbound.flushWorldState();
+        bool full = !g_peerPresent;
+        for (std::deque<coop::u32>::iterator it = leaves.begin(); it != leaves.end(); ++it)
+            if (*it == coop::OWNER_ID_ALL || *it == 0) full = true;
+        if (full) {
+            g_repl.clearPeerReplicationState(gw);
+            g_inbound.flushWorldState();
+        } else {
+            for (std::deque<coop::u32>::iterator it = leaves.begin(); it != leaves.end(); ++it)
+                g_repl.clearOwnerReplicationState(gw, *it);
+        }
     }
 }
 

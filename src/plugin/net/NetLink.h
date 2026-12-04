@@ -22,6 +22,7 @@
 
 #include "../../netproto/Wire.h"
 #include "../core/Inbound.h"
+#include "../core/PerPlayer.h"
 
 namespace coop {
 
@@ -39,7 +40,12 @@ public:
     // MAIN thread: publish this peer's owned entities (copied under lock). The
     // net thread re-broadcasts the latest snapshot each tick. Pass count 0 to
     // publish nothing.
-    void setOwnedEntities(u32 ownerId, const EntityState* arr, unsigned int count);
+    // alwaysCount (protocol 56): the first alwaysCount entries are our own squad
+    // and go to every player; the rest are world NPCs, which a 3-4 player host
+    // sends to each join only near that join's characters or camera. Default:
+    // everything is "always" (the classic 2-player behaviour).
+    void setOwnedEntities(u32 ownerId, const EntityState* arr, unsigned int count,
+                          unsigned int alwaysCount = 0xFFFFFFFFu);
 
     // MAIN thread: queue a reliable one-shot event (KO/death/revive). The net thread
     // drains and sends it on the RELIABLE channel next tick (host broadcasts to all
@@ -232,6 +238,18 @@ public:
     // Session size (protocol 56): the host's maxPlayers. On the host it is the
     // configured value; on a join it arrives with the WELCOME (2 until then).
     unsigned int sessionSize() const { return isHost_ ? maxPlayers_ : (unsigned int)sessionSize_; }
+    // Protocol 56 diagnostics: bytes this peer has sent / received since start
+    // (ENet's totals, UDP payload incl. ENet headers) and, on the host, how many
+    // join packets it relayed. Updated by the net thread every tick; also
+    // logged once a minute as "[net] traffic". Any thread may read.
+    void trafficTotals(unsigned long* sentBytes, unsigned long* recvBytes,
+                       unsigned long* relayedPkts) const {
+        if (sentBytes)   *sentBytes   = (unsigned long)statSent_;
+        if (recvBytes)   *recvBytes   = (unsigned long)statRecv_;
+        if (relayedPkts) *relayedPkts = (unsigned long)statRelayed_;
+    }
+    // HOST, 3-4 players: NPC rows the per-join filter has left out so far.
+    unsigned long npcRowsFiltered() const { return (unsigned long)statSkipped_; }
 
 private:
     static DWORD WINAPI threadEntry(LPVOID self);
@@ -277,6 +295,7 @@ private:
     u32                      outOwner_;
     u32                      outStampMs_; // capture-time stamp for the batch header (v35)
     bool                     haveOut_;
+    unsigned int             outAlways_;  // see setOwnedEntities (guarded by outCs_)
     // Reliable events queued by the main thread, drained + sent by the net thread.
     // Guarded by outCs_ (same publish lock as out_).
     std::vector<EventPacket> outEvents_;
@@ -388,6 +407,11 @@ private:
     u32           rosterKnown_; // JOIN: bitmask of OTHER joins' ids we raised connects for
     unsigned long relayed_;     // HOST: packets forwarded join -> other joins (diagnostics)
     bool          fullNoted_;   // JOIN: already logged "session full" this run
+    volatile LONG statSent_, statRecv_, statRelayed_, statSkipped_; // trafficTotals (net thread writes)
+    // HOST, 3-4 players: where each join's players are (net thread only), for
+    // the per-join NPC filter, and how many NPC rows that filter saved.
+    PlayerAnchors anchors_[MAX_PLAYERS];
+    unsigned long npcRowsSkipped_;
 
     // WAN sim config (set before launch; read-only on the net thread thereafter).
     unsigned int  simDelayMs_;

@@ -16,6 +16,7 @@
 #include <map>
 #include <deque>
 #include <string>
+#include <vector>
 #include "net/NetLink.h"
 
 namespace coop { extern bool g_verbose; }
@@ -212,12 +213,94 @@ static void twoPlayers() {
     h.net.stop();
 }
 
+// Network load: a steady-state movement stream (the 20 Hz entity batches, the
+// bulk of all traffic) with a realistic squad per player. The host also streams
+// the world NPCs around everyone (with 3-4 players it authors all of them).
+// Reliable channels (inventory, stats, ...) are change-gated and small by
+// comparison, so they are not modelled. Numbers are loopback UDP incl. ENet
+// headers; a real link adds IP/UDP headers (~28 B per datagram).
+struct Load { double hostUp, hostDown, joinUp, joinDown; unsigned long filtered; };
+// spread: players stand 5 km apart and the host's NPCs are split evenly
+// around them (exploring separately); otherwise everyone shares one spot.
+static Load measure(int players, unsigned squad, unsigned hostNpcs, bool spread, int port) {
+    Node h("host"), a("A"), b("B"), c("C");
+    Node* all[4] = { &h, &a, &b, &c };
+    h.net.setMaxPlayers((unsigned)players);
+    h.net.startHost(port, &h.in);
+    Sleep(100);
+    for (int i = 1; i < players; ++i) {
+        all[i]->net.startClient("127.0.0.1", port, &all[i]->in);
+        waitId(all, players, *all[i], 5000);
+    }
+    pumpAll(all, players, 300);
+    const float GAP = spread ? 5000.0f : 0.0f;
+    std::vector<EntityState> hostEnts(squad + hostNpcs);
+    std::memset(&hostEnts[0], 0, hostEnts.size() * sizeof(EntityState));
+    for (unsigned k = 0; k < hostNpcs; ++k) {        // NPC k stands near player k % players
+        EntityState& e = hostEnts[squad + k];
+        e.hIndex = 1000 + k;
+        e.x = GAP * (float)(k % (unsigned)players) + 30.0f * (float)(k % 7);
+        e.z = 40.0f * (float)(k % 5);
+    }
+    h.net.setOwnedEntities(0, &hostEnts[0], (unsigned)hostEnts.size(), squad);
+    std::vector<EntityState> js(squad);
+    for (int i = 1; i < players; ++i) {
+        std::memset(&js[0], 0, js.size() * sizeof(EntityState));
+        for (unsigned k = 0; k < squad; ++k) { js[k].x = GAP * (float)i + 5.0f * k; js[k].z = 3.0f * k; }
+        all[i]->net.setOwnedEntities(all[i]->net.localId(), &js[0], squad);
+    }
+    pumpAll(all, players, 500); // warm up (the host learns where everyone is)
+    unsigned long hs0, hr0, js0, jr0;
+    h.net.trafficTotals(&hs0, &hr0, 0); a.net.trafficTotals(&js0, &jr0, 0);
+    const int MS = 3000;
+    pumpAll(all, players, MS);
+    unsigned long hs1, hr1, js1, jr1, rel;
+    h.net.trafficTotals(&hs1, &hr1, &rel); a.net.trafficTotals(&js1, &jr1, 0);
+    Load L;
+    L.hostUp   = (double)(hs1 - hs0) / 1.024 / MS;
+    L.hostDown = (double)(hr1 - hr0) / 1.024 / MS;
+    L.joinUp   = (double)(js1 - js0) / 1.024 / MS;
+    L.joinDown = (double)(jr1 - jr0) / 1.024 / MS;
+    L.filtered = h.net.npcRowsFiltered();
+    std::printf("    %d players %-8s squad %2u, host NPCs %2u: host up %6.1f KB/s down %5.1f | "
+                "join up %5.1f down %6.1f KB/s\n",
+                players, spread ? "apart," : "together,", squad, hostNpcs,
+                L.hostUp, L.hostDown, L.joinUp, L.joinDown);
+    for (int i = players - 1; i >= 1; --i) all[i]->net.stop();
+    h.net.stop();
+    return L;
+}
+
+static void networkLoad() {
+    std::printf("== network load (20 Hz movement stream, loopback, KB/s incl. ENet headers) ==\n");
+    Load two     = measure(2, 10, 40, false, 28121);
+    Load twoApart= measure(2, 10, 40, true,  28122);
+    Load four    = measure(4, 10, 40, false, 28123);
+    Load apart   = measure(4, 10, 40, true,  28124);
+    measure(4, 20, 80, false, 28125);
+    CHECK("counters move (host sent and received something)", two.hostUp > 0 && two.hostDown > 0);
+    CHECK("2 players: the per-join NPC filter never runs", two.filtered == 0 && twoApart.filtered == 0);
+    CHECK("4 players apart: the filter leaves out far NPC rows", apart.filtered > 0);
+    CHECK("4 players together: nothing is filtered (every NPC is near someone's squad)",
+          four.filtered == 0);
+    // Together: the host sends its stream + the other joins' streams to each
+    // join, so ~ (N-1) x (own + (N-2) x join).
+    CHECK("4 players together: host upload under 6x the 2-player upload", four.hostUp < 6.0 * two.hostUp);
+    CHECK("a join's upload does not grow with the player count",
+          four.joinUp < 1.5 * two.joinUp + 1.0);
+    CHECK("4 players apart: per-join NPC filter cuts host upload by a third or more",
+          apart.hostUp < 0.67 * four.hostUp);
+    CHECK("4 players apart: each join downloads less than when together",
+          apart.joinDown < four.joinDown);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "-v") == 0) coop::g_verbose = true;
     std::printf("netlink_loopback: protocol v%u, MAX_PLAYERS=%u\n",
                 (unsigned)PROTOCOL_VERSION, (unsigned)MAX_PLAYERS);
     twoPlayers();
     fourPlayers();
+    networkLoad();
     std::printf("\nnetlink_loopback: %d/%d checks passed%s\n",
                 g_total - g_fail, g_total, g_fail ? " - FAIL" : " - PASS");
     return g_fail ? 1 : 0;

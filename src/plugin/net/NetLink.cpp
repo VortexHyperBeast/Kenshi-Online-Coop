@@ -85,11 +85,12 @@ void pushLocked(CRITICAL_SECTION& cs, std::vector<T>& q, const T& v) {
 NetLink::NetLink()
     : isHost_(false), port_(0),
       enetHost_(0), serverPeer_(0), inbound_(0),
-      outOwner_(0), outStampMs_(0), haveOut_(false),
+      outOwner_(0), outStampMs_(0), haveOut_(false), outAlways_(0xFFFFFFFFu),
       thread_(0), running_(0), stopFlag_(0), myId_(0), sessionSize_(2),
       sendEpoch_(0),
       steamPeer_(0),
       maxPlayers_(2), rosterKnown_(0), relayed_(0), fullNoted_(false),
+      statSent_(0), statRecv_(0), statRelayed_(0), statSkipped_(0), npcRowsSkipped_(0),
       simDelayMs_(0), simJitterMs_(0), simLossPct_(0) {
     InitializeCriticalSection(&outCs_);
     for (u32 i = 0; i < MAX_PLAYERS; ++i) joins_[i] = 0;
@@ -140,9 +141,11 @@ void NetLink::stop() {
     }
 }
 
-void NetLink::setOwnedEntities(u32 ownerId, const EntityState* arr, unsigned int count) {
+void NetLink::setOwnedEntities(u32 ownerId, const EntityState* arr, unsigned int count,
+                               unsigned int alwaysCount) {
     EnterCriticalSection(&outCs_);
     outOwner_ = ownerId;
+    outAlways_ = alwaysCount;
     if (arr && count > 0) out_.assign(arr, arr + count);
     else                  out_.clear();
     // Capture-time stamp (v35). The net thread may re-send this same snapshot
@@ -542,6 +545,8 @@ void NetLink::threadLoop() {
     relayed_     = 0;
     fullNoted_   = false;
     DWORD lastConnectAttempt = GetTickCount();
+    DWORD trafficLogMs = GetTickCount();
+    unsigned long trafficSent0 = 0, trafficRecv0 = 0, trafficRelay0 = 0, trafficSkip0 = 0;
 
     // Wall-clock time-sync state (client only). The join pings every ~2 s; each
     // pong yields an (rtt, offset) sample; the minimum-RTT sample wins (NTP
@@ -578,6 +583,34 @@ void NetLink::threadLoop() {
                 serverPeer_ = enet_host_connect(enetHost_, &addr, CH_COUNT, 0);
                 if (steam && serverPeer_) serverPeer_->mtu = 1200;
                 netLog(serverPeer_ ? "reconnecting" : "reconnect failed");
+            }
+        }
+
+        // Traffic diagnostics (protocol 56): publish the totals, and once a
+        // minute log the rate - with 3-4 players the host uploads every
+        // join's stream to every other join, so this is the number to watch.
+        {
+            InterlockedExchange(&statSent_, (LONG)enetHost_->totalSentData);
+            InterlockedExchange(&statRecv_, (LONG)enetHost_->totalReceivedData);
+            InterlockedExchange(&statRelayed_, (LONG)relayed_);
+            InterlockedExchange(&statSkipped_, (LONG)npcRowsSkipped_);
+            const DWORD tnow = GetTickCount();
+            const DWORD span = tnow - trafficLogMs;
+            if (span >= 60000) {
+                const unsigned long s1 = (unsigned long)enetHost_->totalSentData;
+                const unsigned long r1 = (unsigned long)enetHost_->totalReceivedData;
+                char b[160];
+                _snprintf(b, sizeof(b) - 1,
+                          "traffic up=%.1f KB/s down=%.1f KB/s relayed=%lu pkts/min "
+                          "npcRowsFiltered=%lu/min peers=%u",
+                          (double)(unsigned long)(s1 - trafficSent0) / 1.024 / (double)span,
+                          (double)(unsigned long)(r1 - trafficRecv0) / 1.024 / (double)span,
+                          relayed_ - trafficRelay0, npcRowsSkipped_ - trafficSkip0,
+                          isHost_ ? admittedJoins() : (unsigned)sessionSize_);
+                b[sizeof(b) - 1] = '\0';
+                netLog(b);
+                trafficLogMs = tnow; trafficSent0 = s1; trafficRecv0 = r1;
+                trafficRelay0 = relayed_; trafficSkip0 = npcRowsSkipped_;
             }
         }
 
@@ -646,6 +679,7 @@ void NetLink::threadLoop() {
                                 }
                                 joins_[id] = ev.peer;
                                 epochSeen_.erase(id);
+                                anchors_[id].reset();
                                 ev.peer->data = (void*)(size_t)id;
                                 WelcomePacket w;
                                 w.type = (u8)PKT_WELCOME; w.version = PROTOCOL_VERSION; w.playerId = id;
@@ -702,9 +736,18 @@ void NetLink::threadLoop() {
                             // before they reach the WAN-sim queue / interp buffers.
                             if (len >= need && acceptEpoch(hdr.ownerId, hdr.epoch)) {
                                 const enet_uint8* p = ev.packet->data + sizeof(EntityBatchHeader);
+                                // Host: note where this join's players are (per-join
+                                // NPC filter, 3-4 players). Keyed by the connection's
+                                // id, never the header's, so a join cannot steer
+                                // another player's stream.
+                                const u32 from = isHost_ ? (u32)(size_t)ev.peer->data : 0u;
+                                const bool track = isHost_ && from != 0 && from < MAX_PLAYERS &&
+                                                   joins_[from] == ev.peer && hdr.ownerId == from;
+                                const unsigned long tnow = (unsigned long)GetTickCount();
                                 for (unsigned i = 0; i < hdr.count; ++i) {
                                     EntityState e;
                                     std::memcpy(&e, p + i * sizeof(EntityState), sizeof(e));
+                                    if (track) anchors_[from].notePos(tnow, e.x, e.z);
                                     deliverEntity(hdr.ownerId, hdr.sendMs, e);
                                 }
                             }
@@ -1092,6 +1135,12 @@ void NetLink::threadLoop() {
                         // gate needs each side to know where the peer is
                         // looking, not just the host.
                         CamHintPacket chp;
+                        if (isHost_ && readPacket(ev.packet->data, (unsigned)ev.packet->dataLength, &chp)) {
+                            const u32 from = (u32)(size_t)ev.peer->data;
+                            if (from != 0 && from < MAX_PLAYERS && joins_[from] == ev.peer &&
+                                chp.ownerId == from)
+                                anchors_[from].noteCam((unsigned long)GetTickCount(), chp.x, chp.z);
+                        }
                         if (readPacket(ev.packet->data, (unsigned)ev.packet->dataLength, &chp)
                             && inbound_) {
                             inbound_->pushCamHint(chp.ownerId, chp);
@@ -1151,6 +1200,7 @@ void NetLink::threadLoop() {
                         if (id != 0 && id < MAX_PLAYERS && joins_[id] == ev.peer) {
                             joins_[id] = 0;
                             epochSeen_.erase(id); // its epoch sequence ends (v44)
+                            anchors_[id].reset();
                             if (inbound_) inbound_->pushLeave(id);
                             sendRoster();
                         }
@@ -2031,14 +2081,57 @@ void NetLink::threadLoop() {
         u32  owner = 0;
         u32  stamp = 0;
         bool have  = false;
+        unsigned int always = 0xFFFFFFFFu;
         EnterCriticalSection(&outCs_);
         ents  = out_;
         owner = outOwner_;
         stamp = outStampMs_;
         have  = haveOut_;
+        always = outAlways_;
         LeaveCriticalSection(&outCs_);
 
-        if (have && !ents.empty()) {
+        // Protocol 56, HOST of a 3-4 player session: the world NPCs we stream
+        // go to each join only where that join has characters or its camera
+        // (NPC_FILTER_R covers the near tier at 260 u and the fast mid tier at
+        // 700 u with room to spare). Our own squad always goes to everyone.
+        // Players who split up across the map then stop paying for each
+        // other's NPCs, which is most of the host's upload. A join we have not
+        // heard from recently gets everything (safe default). Two-player
+        // sessions never take this path.
+        if (have && !ents.empty() && isHost_ && maxPlayers_ > 2 &&
+            always < (unsigned int)ents.size()) {
+            const float         NPC_FILTER_R   = 1200.0f;
+            const unsigned long ANCHOR_MAX_AGE = 3000;
+            const unsigned long tnow = (unsigned long)GetTickCount();
+            std::vector<EntityState> mine;
+            mine.reserve(ents.size());
+            for (u32 id = 1; id < MAX_PLAYERS; ++id) {
+                ENetPeer* jp = joins_[id];
+                if (jp == 0 || jp->state != ENET_PEER_STATE_CONNECTED) continue;
+                const PlayerAnchors& an = anchors_[id];
+                const bool filter = an.fresh(tnow, ANCHOR_MAX_AGE);
+                mine.assign(ents.begin(), ents.begin() + always);
+                for (size_t k = always; k < ents.size(); ++k) {
+                    if (!filter || an.isNear(tnow, ents[k].x, ents[k].z, NPC_FILTER_R, ANCHOR_MAX_AGE))
+                        mine.push_back(ents[k]);
+                    else
+                        ++npcRowsSkipped_;
+                }
+                for (size_t off = 0; off < mine.size(); off += batchCap) {
+                    unsigned count = (unsigned)(mine.size() - off);
+                    if (count > batchCap) count = batchCap;
+                    unsigned bytes = sizeof(EntityBatchHeader) + count * sizeof(EntityState);
+                    ENetPacket* out = enet_packet_create(0, bytes, 0 /*unreliable*/);
+                    EntityBatchHeader hdr;
+                    hdr.type = (u8)PKT_ENTITY_BATCH; hdr.ownerId = owner; hdr.count = (u8)count;
+                    hdr.sendMs = stamp;
+                    hdr.epoch  = (u32)sendEpoch_;
+                    std::memcpy(out->data, &hdr, sizeof(hdr));
+                    std::memcpy(out->data + sizeof(hdr), &mine[off], count * sizeof(EntityState));
+                    if (enet_peer_send(jp, CH_UNRELIABLE, out) != 0) enet_packet_destroy(out);
+                }
+            }
+        } else if (have && !ents.empty()) {
             for (size_t off = 0; off < ents.size(); off += batchCap) {
                 unsigned count = (unsigned)(ents.size() - off);
                 if (count > batchCap) count = batchCap;

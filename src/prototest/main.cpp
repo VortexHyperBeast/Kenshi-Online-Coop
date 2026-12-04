@@ -1256,6 +1256,40 @@ static void testMultiplayer() {
         n = pc.fresh(2000, 3000, out, 1);
         CHECK_EQ("cams: capped at maxOut", n, 1);
     }
+    // A player who leaves and rejoins under the same id restarts its seq
+    // counter; drop() forgets the old high-water mark for that id only.
+    {
+        PeerSeqGuard g;
+        CHECK("seq drop: seq 50 from player 2", g.accept(2, 50));
+        CHECK("seq drop: seq 60 from player 3", g.accept(3, 60));
+        CHECK("seq drop: restarted counter refused before drop", !g.accept(2, 1));
+        g.drop(2);
+        CHECK("seq drop: restarted counter accepted after drop", g.accept(2, 1));
+        CHECK("seq drop: other players keep their guard", !g.accept(3, 59));
+    }
+    // Per-join NPC filter anchors (host, 3-4 players).
+    {
+        PlayerAnchors an;
+        CHECK("anchors: nothing heard yet = not fresh (send everything)", !an.fresh(1000, 3000));
+        an.notePos(1000, 100.0f, 100.0f);
+        an.notePos(1000, 120.0f, 110.0f);   // merged into the first anchor
+        an.notePos(1000, 5000.0f, 0.0f);    // a squad member far away
+        CHECK_EQ("anchors: nearby members merge", an.n[an.cur], 2);
+        CHECK("anchors: fresh after a batch", an.fresh(1500, 3000));
+        CHECK("anchors: NPC near the squad passes", an.isNear(1500, 900.0f, 100.0f, 1200.0f, 3000));
+        CHECK("anchors: NPC near the far member passes", an.isNear(1500, 5900.0f, 0.0f, 1200.0f, 3000));
+        CHECK("anchors: NPC far from everyone is filtered", !an.isNear(1500, 2600.0f, 3000.0f, 1200.0f, 3000));
+        an.noteCam(1500, 2600.0f, 3000.0f);
+        CHECK("anchors: NPC near the camera passes", an.isNear(1600, 2650.0f, 3000.0f, 1200.0f, 3000));
+        CHECK("anchors: stale camera ignored", !an.isNear(5000, 2650.0f, 3000.0f, 1200.0f, 3000));
+        an.notePos(2100, 0.0f, 0.0f);       // new generation; the previous one stays
+        CHECK("anchors: previous generation still counts", an.isNear(2100, 5900.0f, 0.0f, 1200.0f, 3000));
+        an.notePos(3200, 0.0f, 0.0f);       // two generations on, the far member is gone
+        CHECK("anchors: old positions age out", !an.isNear(3200, 5900.0f, 0.0f, 1200.0f, 3000));
+        CHECK("anchors: silent join goes stale (send everything)", !an.fresh(7000, 3000));
+        for (int i = 0; i < 100; ++i) an.notePos(4000, 1000.0f * (float)i, 0.0f);
+        CHECK("anchors: capped", an.n[an.cur] <= (unsigned)PlayerAnchors::CAP);
+    }
     // Multi-sender row guard (symmetric channels): another sender's lower seq
     // is still taken; within one sender stale rows drop. Single-sender
     // (2-player) behaviour is plain gateSeqAccept.

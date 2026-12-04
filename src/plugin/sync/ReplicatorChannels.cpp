@@ -1096,6 +1096,40 @@ void Replicator::publishResearch(const SyncContext& ctx) {
     const unsigned int SID_CAP   = 48;
     static char sids[MAX_KNOWN * SID_CAP]; // main-thread only
     unsigned int n = engine::researchEnumKnown(gw, sids, SID_CAP, MAX_KNOWN);
+    if (!ctx.isHost) {
+        // Protocol 56, join half: report only what this join unlocked itself.
+        // The first sample is the baseline (the host's tree, from the shared
+        // save); a sid known since then that no host row has confirmed is a
+        // local unlock - the join's own squad ran the research bench - and goes
+        // to the host, which applies it and re-broadcasts it to every player.
+        // Known-set membership only grows, so a repeat is harmless.
+        if (n == 0) return; // store not up yet: do not baseline an empty tree
+        const bool seeding = !researchSeeded_;
+        researchSeeded_ = true;
+        for (unsigned int i = 0; i < n; ++i) {
+            const char* sid = sids + (size_t)i * SID_CAP;
+            ResearchRow& rr = researchRows_[std::string(sid)];
+            if (seeding) { rr.baseline = true; continue; }
+            if (rr.baseline || rr.applied) continue;
+            if (rr.lastSendMs != 0 && (now - rr.lastSendMs) < RESEND_MS) continue;
+            const bool first = !rr.sent;
+            rr.sent = true; rr.lastSendMs = now;
+            ResearchPacket pkt;
+            memset(&pkt, 0, sizeof(pkt));
+            pkt.type    = (u8)PKT_RESEARCH;
+            pkt.ownerId = ownerId;
+            pkt.seq     = researchSeqOut_++;
+            strncpy(pkt.sid, sid, sizeof(pkt.sid) - 1);
+            net.queueResearch(pkt);
+            if (first) {
+                char b[128];
+                _snprintf(b, sizeof(b) - 1, "[research] JOIN-UNLOCK SEND sid='%s' seq=%u",
+                          pkt.sid, pkt.seq);
+                b[sizeof(b) - 1] = '\0'; coop::logLine(b);
+            }
+        }
+        return;
+    }
     for (unsigned int i = 0; i < n; ++i) {
         const char* sid = sids + (size_t)i * SID_CAP;
         ResearchRow& rr = researchRows_[std::string(sid)];
@@ -1136,9 +1170,17 @@ void Replicator::applyResearch(const SyncContext& ctx) {
         sid[sizeof(sid) - 1] = '\0';
         if (!sid[0]) continue;
         ResearchRow& rr = researchRows_[std::string(sid)];
-        if (!sync::gateSeqAccept(rr.seqSeen, p.seq)) continue; // stale/dup row
-        rr.seqSeen = p.seq;
-        if (rr.applied) continue; // landed earlier; resends are no-ops
+        if (ctx.isHost) {
+            // Protocol 56: a join's own unlock. Each join runs its own seq
+            // counter, so the per-sid guard (one sender) does not apply; the
+            // known set is monotonic and startResearch is skipped once known,
+            // so a repeat is a no-op. Our publish then broadcasts the sid.
+            if (rr.applied) continue;
+        } else {
+            if (!sync::gateSeqAccept(rr.seqSeen, p.seq)) continue; // stale/dup row
+            rr.seqSeen = p.seq;
+            if (rr.applied) continue; // landed earlier; resends are no-ops
+        }
         int known = -1, can = -1;
         int rc = engine::researchQueryBySid(gw, sid, &known, &can);
         if (rc != 1) continue; // store/levers not up yet; the resend retries
@@ -1765,7 +1807,10 @@ void Replicator::driveSampledChannels(const SyncContext& ctx) {
         // so a pairing that arrives this tick is usable by the very next row.
         { &Replicator::fixtureSync_,  0,                     &Replicator::publishFixtures,   &Replicator::applyFixtures,   false },
         { &Replicator::prodSync_,     0,                     &Replicator::publishProd,       &Replicator::applyProd,       true  },
-        { &Replicator::researchSync_, 0,                     &Replicator::publishResearch,   &Replicator::applyResearch,   true  },
+        // Protocol 56: research runs both ways. The host stays the authority
+        // (its rows are what joins apply), but a join's own unlock is reported
+        // up (publishResearch's join half) instead of being lost.
+        { &Replicator::researchSync_, 0,                     &Replicator::publishResearch,   &Replicator::applyResearch,   false },
         { &Replicator::deedSync_,     0,                     &Replicator::publishDeeds,      &Replicator::applyDeeds,      false }
     };
     const int n = (int)(sizeof(kCh) / sizeof(kCh[0]));

@@ -35,6 +35,8 @@ struct PeerSeqGuard {
         s = seq;
         return true;
     }
+    // A player who left may come back under the same id with a fresh counter.
+    void drop(u32 ownerId) { if (ownerId < MAX_PLAYERS) seen[ownerId] = 0; }
 };
 
 // Host side of the consensus game speed: every join's latest request + combat
@@ -118,6 +120,54 @@ struct PeerCams {
             ++n;
         }
         return n;
+    }
+};
+
+// Host side (protocol 56): where one join's players are, for filtering the
+// host's world-NPC stream per join in a 3-4 player session. Anchors are the
+// join's own squad positions (from its entity batches) and its camera hint,
+// on the ground plane (x,z). Two generations are kept so the set never empties
+// between batches. Not fresh (nothing heard for a while) means "send that join
+// everything" - the safe answer.
+struct PlayerAnchors {
+    enum { CAP = 32 };
+    float a[2][CAP][2];
+    unsigned int n[2];
+    unsigned int cur;
+    unsigned long genMs, seenMs, camMs;
+    float cam[2];
+    PlayerAnchors() { reset(); }
+    void reset() { n[0] = n[1] = 0; cur = 0; genMs = seenMs = camMs = 0; cam[0] = cam[1] = 0.0f; }
+    // One squad position. Positions within MERGE of an anchor already in this
+    // generation are folded into it (a squad standing together is one anchor).
+    void notePos(unsigned long nowMs, float x, float z) {
+        const float MERGE = 60.0f;
+        if (seenMs == 0 || (unsigned long)(nowMs - genMs) >= 1000) {
+            cur ^= 1u; n[cur] = 0; genMs = nowMs;  // previous generation stays readable
+        }
+        seenMs = nowMs;
+        for (unsigned int i = 0; i < n[cur]; ++i) {
+            float dx = a[cur][i][0] - x, dz = a[cur][i][1] - z;
+            if (dx * dx + dz * dz <= MERGE * MERGE) return;
+        }
+        if (n[cur] < CAP) { a[cur][n[cur]][0] = x; a[cur][n[cur]][1] = z; ++n[cur]; }
+    }
+    void noteCam(unsigned long nowMs, float x, float z) { cam[0] = x; cam[1] = z; camMs = nowMs ? nowMs : 1; }
+    bool fresh(unsigned long nowMs, unsigned long maxAgeMs) const {
+        return seenMs != 0 && (unsigned long)(nowMs - seenMs) <= maxAgeMs && (n[0] + n[1]) > 0;
+    }
+    bool isNear(unsigned long nowMs, float x, float z, float r, unsigned long camAgeMs) const {
+        const float r2 = r * r;
+        for (unsigned int g = 0; g < 2; ++g)
+            for (unsigned int i = 0; i < n[g]; ++i) {
+                float dx = a[g][i][0] - x, dz = a[g][i][1] - z;
+                if (dx * dx + dz * dz <= r2) return true;
+            }
+        if (camMs != 0 && (unsigned long)(nowMs - camMs) <= camAgeMs) {
+            float dx = cam[0] - x, dz = cam[1] - z;
+            if (dx * dx + dz * dz <= r2) return true;
+        }
+        return false;
     }
 };
 
