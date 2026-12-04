@@ -223,6 +223,7 @@ void Replicator::resetSession() {
     // Protocol 43: the camera hint describes the OLD world's coordinates.
     camHintSendMs_ = 0;
     peerCamMs_ = 0;
+    peerCams_.reset();
     // Attention latches are per-hand state about the OLD world's geometry.
     attnObs_.clear();
     attnObsPeer_.clear();
@@ -315,6 +316,8 @@ void Replicator::resetSession() {
     speedPeerReq_     = -1.0f;
     speedMyCombat_    = false;
     speedPeerCombat_  = false;
+    speedVotes_.reset();
+    speedSeq_.reset();
     speedLastSet_     = -1.0f;
     speedSeqSeen_     = 0;
     speedLastSendMs_  = 0;
@@ -322,6 +325,8 @@ void Replicator::resetSession() {
     speedCombatHoldMs_ = 0;
     timeSlew_         = 1.0f;
     timeSeqSeen_      = 0;
+    timeSeq_.reset();
+    timeJoins_.reset();
     timeLastSendMs_   = 0;
     timeSlewApplied_  = -1.0f;
     // Sample-cadence clocks restart.

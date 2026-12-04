@@ -293,6 +293,49 @@ void armConnectPush(coop::u32 joinId) {
         coopErr("[boot] connect-push save FAILED to issue");
 }
 
+// Protocol 56: adapt to the session size. Each player gets an interest sphere
+// around their squad-tab leader. In a 3-4 player session the two systems that
+// were designed strictly for "host vs one join" - presence authority (cell
+// claims) and the attention/dormancy gate - fall back to their documented OFF
+// modes: the host authors every world NPC and every body counts as observed
+// (the v0.46 model, which the original author kept as the A/B baseline). An
+// explicit KENSHICOOP_CELL_AUTH / KENSHICOOP_ATTENTION_RADIUS still wins.
+// A 2-player session changes nothing. Called by the host at start and by a
+// join once its WELCOME tells it the host's size.
+void applySessionSize(unsigned int n) {
+    // The configured values, captured once, so a later 2-player session in the
+    // same game run gets them back.
+    static bool  s_haveBase = false;
+    static bool  s_baseCellAuth = true;
+    static float s_baseAttn = 0.0f;
+    if (!s_haveBase) {
+        s_haveBase = true; s_baseCellAuth = g_cfg.cellAuth; s_baseAttn = g_cfg.attentionRadius;
+    }
+    coop::engine::setInterestTabCap(n);
+    const bool multi = (n > 2);
+    const bool wantCell = (multi && getenv("KENSHICOOP_CELL_AUTH") == 0) ? false : s_baseCellAuth;
+    const float wantAttn = (multi && getenv("KENSHICOOP_ATTENTION_RADIUS") == 0) ? 0.0f : s_baseAttn;
+    if (wantCell != g_cfg.cellAuth) {
+        g_cfg.cellAuth = wantCell;
+        g_repl.setCellAuth(wantCell);
+        g_repl.setStreamNpcs(g_cfg.isHost || wantCell);
+        coopLog(wantCell ? "[coop] presence authority back ON (configured value)"
+                         : "[coop] 3-4 player session: presence authority OFF (host authors world NPCs)");
+    }
+    if (wantAttn != g_cfg.attentionRadius) {
+        g_cfg.attentionRadius = wantAttn;
+        g_repl.setAttentionRadius(wantAttn);
+        coopLog(wantAttn > 0.0f ? "[coop] attention gate back ON (configured value)"
+                                : "[coop] 3-4 player session: attention gate OFF (every body observed)");
+    }
+    if (multi) {
+        char b[112];
+        _snprintf(b, sizeof(b) - 1, "[coop] session size %u: one interest sphere per player", n);
+        b[sizeof(b) - 1] = '\0';
+        coopLog(b);
+    }
+}
+
 // Drain peer connect/leave events and surface a single game-thread confirmation
 // per event. The net thread already logs the handshake; this proves the event
 // reached the game thread cleanly (and is where later stages spawn/sweep).
@@ -310,6 +353,7 @@ void processNetEvents(GameWorld* gw) {
         // Protocol 56: a join learns its player id from the WELCOME (the host's
         // connect edge, id 0). The 3rd/4th player owns squad tab {2}/{3}, not
         // the {1} assumed at connect time, so re-resolve once the id is known.
+        if (!g_cfg.isHost && *it == 0) applySessionSize(g_net.sessionSize());
         if (!g_cfg.isHost && *it == 0 && !g_cfg.ownRanksFromEnv) {
             std::set<unsigned int> want;
             coop::resolveOwnRanks(want, false, false, g_net.localId());
@@ -530,10 +574,13 @@ void driveSaveSync() {
         for (std::deque<coop::InboundSaveAck>::iterator it = acks.begin();
              it != acks.end(); ++it) {
             char b[144];
+            // Protocol 56: with several joins each one ACKs; from= tells them
+            // apart (appended, so the oracles' "XFER-ACK id=.. ok=.." regex
+            // still matches). noteAck is diagnostics only and keeps the latest.
             _snprintf(b, sizeof(b) - 1,
-                      "[save] XFER-ACK id=%u ok=%u files=%u bytes=%I64u",
+                      "[save] XFER-ACK id=%u ok=%u files=%u bytes=%I64u from=%u",
                       it->pkt.xferId, (unsigned)it->pkt.ok,
-                      (unsigned)it->pkt.files, it->pkt.bytes);
+                      (unsigned)it->pkt.files, it->pkt.bytes, (unsigned)it->ownerId);
             b[sizeof(b) - 1] = '\0';
             if (it->pkt.ok) coopLog(b); else coopErr(b);
             coop::savexfer::noteAck(it->pkt.xferId, it->pkt.ok ? 1 : 0);
@@ -1839,8 +1886,10 @@ void startNetworking() {
     }
 
     // Session size (protocol 56). Only the host's value matters: it admits up to
-    // maxPlayers-1 joins and relays their state to each other.
+    // maxPlayers-1 joins and relays their state to each other. A join starts
+    // from the classic size and adapts when its WELCOME arrives.
     g_net.setMaxPlayers(g_cfg.maxPlayers);
+    applySessionSize(g_cfg.isHost ? g_cfg.maxPlayers : 2u);
     coop::steaminvite::setMaxMembers((int)g_cfg.maxPlayers);
 
     bool ok;

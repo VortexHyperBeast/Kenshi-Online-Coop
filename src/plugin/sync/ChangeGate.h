@@ -73,6 +73,23 @@ inline bool gateSeqAccept(unsigned int seqSeen, unsigned int incomingSeq) {
     return seqSeen == 0 || incomingSeq > seqSeen;
 }
 
+// Protocol 56: the same guard for a row that SEVERAL senders may write (the
+// symmetric channels: factions, doors, deeds, fixtures, building doors). Each
+// sender has its own seq counter, so comparing one sender's seq against the
+// last one accepted from ANOTHER sender would drop real rows. A row from a
+// different sender than the last accepted one is always taken (rows carry
+// absolute state, latest arrival wins); within one sender the usual rule
+// holds. seqFrom starts at 0 (the host). With two players each client only
+// ever hears from one sender, so this is exactly gateSeqAccept.
+// On true the caller stamps seqSeen = incomingSeq (seqFrom is stamped here).
+inline bool gateSeqAcceptFrom(unsigned int seqSeen, unsigned int& seqFrom,
+                              unsigned int sender, unsigned int incomingSeq) {
+    if (seqSeen != 0 && sender != seqFrom) { seqFrom = sender; return true; }
+    if (!gateSeqAccept(seqSeen, incomingSeq)) return false;
+    seqFrom = sender;
+    return true;
+}
+
 } // namespace sync
 } // namespace coop
 

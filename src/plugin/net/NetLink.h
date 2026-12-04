@@ -229,6 +229,9 @@ public:
     // atomic on x86/x64 and the volatile bars the compiler from caching a stale
     // value (Phase 4: myId_ cross-thread safety).
     u32  localId()   const { return (u32)myId_; }
+    // Session size (protocol 56): the host's maxPlayers. On the host it is the
+    // configured value; on a join it arrives with the WELCOME (2 until then).
+    unsigned int sessionSize() const { return isHost_ ? maxPlayers_ : (unsigned int)sessionSize_; }
 
 private:
     static DWORD WINAPI threadEntry(LPVOID self);
@@ -364,6 +367,7 @@ private:
     // Written by the NET thread on WELCOME (InterlockedExchange) and read on the
     // MAIN thread via localId(); volatile LONG so the read is atomic + uncached.
     volatile LONG myId_;
+    volatile LONG sessionSize_; // JOIN: host's maxPlayers from the WELCOME (protocol 56)
 
     // Session epoch (protocol 44). sendEpoch_ is bumped by the MAIN thread
     // (InterlockedIncrement in bumpSessionEpoch) and read by the NET thread when

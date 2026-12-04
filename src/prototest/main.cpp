@@ -33,6 +33,7 @@
 #include "../plugin/core/Inbound.h" // Phase 0 queue-lifecycle fixes (header-only)
 #include "../plugin/game/EngineFaults.h" // Phase 5c: fault throttle (pure inline)
 #include "../plugin/game/EngineCaps.h"   // Phase 5d: capability registry (pure inline)
+#include "../plugin/core/PerPlayer.h"     // protocol 56: per-player votes/clocks/cams/seq
 #include "../plugin/sync/ChangeGate.h"   // Phase 6: change-gated send/accept policy
 #include "../plugin/sync/SaveXfer.h"     // Part A: real save-transfer receiver end-to-end
 
@@ -73,7 +74,7 @@ static int g_total  = 0;
 static void testSizes() {
     std::printf("== wire struct sizes (the packed contract both clients memcpy) ==\n");
     CHECK_EQ("sizeof(HelloPacket)",             sizeof(HelloPacket),             4);
-    CHECK_EQ("sizeof(WelcomePacket)",           sizeof(WelcomePacket),           7);
+    CHECK_EQ("sizeof(WelcomePacket)",           sizeof(WelcomePacket),           8); // v56: +maxPlayers
     CHECK_EQ("sizeof(EventPacket)",             sizeof(EventPacket),             54);
     CHECK_EQ("sizeof(EntityState)",             sizeof(EntityState),             79);
     CHECK_EQ("sizeof(EntityBatchHeader)",       sizeof(EntityBatchHeader),       14); // v35: +sendMs; v44: +epoch
@@ -1200,6 +1201,81 @@ static void testMultiplayer() {
         resolveOwnRanks(r, true,  false, 2); CHECK("host stays {0} whatever the id", ranksAre(r, 0, -1));
         r.clear(); r.insert(5u);
         resolveOwnRanks(r, false, true, 2);  CHECK("env override kept for id 2", ranksAre(r, 5, -1));
+    }
+
+    // Per-sender stale guard: two joins' seq spaces must not interfere.
+    {
+        PeerSeqGuard g;
+        CHECK("seq: first from A", g.accept(1, 100));
+        CHECK("seq: first from B (lower than A's) still taken", g.accept(2, 5));
+        CHECK("seq: A newer", g.accept(1, 101));
+        CHECK("seq: A stale dropped", !g.accept(1, 100));
+        CHECK("seq: B newer", g.accept(2, 6));
+        CHECK("seq: seq 0 always passes", g.accept(2, 0));
+        CHECK("seq: wrap-safe", g.accept(3, 0xFFFFFFF0u) && g.accept(3, 3u));
+        CHECK("seq: unknown sender not guarded", g.accept(99, 1) && g.accept(99, 1));
+    }
+    // Speed consensus: min over every join; combat if anyone fights.
+    {
+        SpeedVotes v;
+        CHECK("speed: no votes -> -1", v.minReq() < 0.0f && !v.anyCombat());
+        v.set(1, 3.0f, false);
+        CHECK("speed: one join = its request (2-player behaviour)", v.minReq() == 3.0f);
+        v.set(2, 1.0f, false); v.set(3, 2.0f, true);
+        CHECK("speed: min over all joins", v.minReq() == 1.0f);
+        CHECK("speed: combat if any join fights", v.anyCombat());
+        v.set(2, 5.0f, false);
+        CHECK("speed: B raising does not override C's lower vote", v.minReq() == 2.0f);
+        v.set(1, 0.0f, false);
+        CHECK("speed: anyone can pause", v.minReq() == 0.0f);
+        v.drop(1); v.drop(3);
+        CHECK("speed: dropped votes stop counting", v.minReq() == 5.0f && !v.anyCombat());
+        v.set(0, 2.0f, false);
+        CHECK("speed: pre-WELCOME id 0 maps to slot 1", v.req[1] == 2.0f);
+    }
+    // Clock brake: slowest FRESH join.
+    {
+        PeerClockReports c; double h = -1.0;
+        CHECK("clock: none fresh", !c.slowest(1000, 5000, &h));
+        c.set(1, 10.50, 1000);
+        CHECK("clock: one join", c.slowest(1000, 5000, &h) && h == 10.50);
+        c.set(2, 10.40, 2000); c.set(3, 10.60, 2000);
+        CHECK("clock: slowest of several", c.slowest(2000, 5000, &h) && h == 10.40);
+        CHECK("clock: stale report ignored", c.slowest(6500, 5000, &h) && h == 10.40);
+        CHECK("clock: all stale -> none", !c.slowest(9000, 5000, &h));
+    }
+    // Camera hints: one per player, freshest first, stale dropped.
+    {
+        PeerCams pc; float out[9];
+        pc.set(1, 1, 2, 3, 1000); pc.set(2, 4, 5, 6, 1500); pc.set(3, 7, 8, 9, 200);
+        unsigned int n = pc.fresh(2000, 3000, out, 3);
+        CHECK_EQ("cams: all fresh", n, 3);
+        CHECK("cams: most recent first", out[0] == 4.0f && out[3] == 1.0f && out[6] == 7.0f);
+        n = pc.fresh(4000, 3000, out, 3);
+        CHECK_EQ("cams: stale dropped", n, 2);
+        n = pc.fresh(2000, 3000, out, 1);
+        CHECK_EQ("cams: capped at maxOut", n, 1);
+    }
+    // Multi-sender row guard (symmetric channels): another sender's lower seq
+    // is still taken; within one sender stale rows drop. Single-sender
+    // (2-player) behaviour is plain gateSeqAccept.
+    {
+        unsigned int seen = 0, from = 0;
+        CHECK("row: first row", sync::gateSeqAcceptFrom(seen, from, 0, 500)); seen = 500;
+        CHECK("row: same sender stale dropped", !sync::gateSeqAcceptFrom(seen, from, 0, 400));
+        CHECK("row: other sender's lower seq taken", sync::gateSeqAcceptFrom(seen, from, 2, 20)); seen = 20;
+        CHECK("row: that sender's stale dropped", !sync::gateSeqAcceptFrom(seen, from, 2, 19));
+        unsigned int s1 = 0, f1 = 0; bool same = true;
+        for (unsigned int q = 1; q < 50 && same; ++q) {
+            unsigned int inc = (q * 7) % 23; // shuffled seqs from ONE sender
+            bool a = sync::gateSeqAccept(s1, inc);
+            unsigned int s2 = s1, f2 = f1;
+            bool b = sync::gateSeqAcceptFrom(s2, f2, 1, inc);
+            same = (a == b);
+            if (a) s1 = inc;
+            f1 = f2;
+        }
+        CHECK("row: single sender == classic guard", same);
     }
 }
 

@@ -48,28 +48,29 @@ deltas, join clock reports) and host-authoritative types.
   first friend to accept starts the session; the others are added to it. The
   manual "paste Steam ID" path still connects only one friend.
 
-## Still to fix / verify for 3-4 players
+## 3-4 player follow-ups (second commit on PR #1)
 
-Found while reading the code. None of these affect 2-player sessions.
+| Gap found | Fix | 2-player effect |
+|---|---|---|
+| Game speed kept one request + one seq guard on the host | `SpeedVotes` + `PeerSeqGuard` (`core/PerPlayer.h`): min over every join, combat cap if anyone fights | none (one join = same values) |
+| Time sync compared one seq and braked for one join | Per-player reports; the host brakes for the slowest join with a fresh report | none |
+| NPC streaming followed 2 tab leaders + the last camera hint | One interest sphere per player's tab leader (`setInterestTabCap`), every player's camera (`setPeerCamHints`) | none (cap 2, one camera) |
+| Presence authority (cell claims) and the attention/dormancy gate were designed for host vs one join | In a 3-4 player session both fall back to their documented OFF modes: the host authors every world NPC, every body counts as observed. The join learns the session size from the WELCOME (`maxPlayers`, protocol 56). Env overrides still win | none |
+| Symmetric rows (factions, doors, deeds, fixtures, building doors) compared seqs across senders and dropped real rows | `gateSeqAcceptFrom`: per-sender guard | identical (proven in prototest) |
+| Join-to-join item transfers: every client answered, the first answer settled | Bystander joins still move their copy but only the host and the owner of an end answer | none |
+| Save-transfer ACKs | Diagnostics only (nothing waits on them); the log now says which player ACKed | none |
 
-1. **Leave = full re-mint.** Any player leaving clears every proxy (there is no
-   per-owner clear yet), and the remaining players' streams re-mint them. Works,
-   but is a visible hitch. Add a per-owner clear.
-2. **Game speed** keeps one `speedPeerReq_` and one `speedSeqSeen_` on the
-   host, so with 2+ joins the latest request wins instead of the minimum, and
-   one join's requests can be dropped as stale. Make both per player.
-3. **Time sync** (`timeSeqSeen_`) has the same single-sequence pattern for the
-   joins' clock reports.
-4. **NPC streaming interest** follows one `peerCam_` on the host, so NPCs are
-   streamed around whichever join sent the last camera hint. Track one per join.
-5. **Save transfers** (`SAVE_BEGIN/FILE/DONE`) are broadcast to every join and
-   `savexfer::noteAck` was written for one ACK. Check the ACK accounting with 2+
-   joins.
-6. **Cell claims / presence authority** were designed for host vs one join.
-   Verify two joins standing in the same cell.
-7. **Cross-owner transfers between two joins** (`INV_XFER` where neither side
-   is the host). Verify the container hands resolve on the third machine.
-8. **Regression harness** (`scripts/`) drives two clients. Extend it to 3-4.
+## Still to verify in game
+
+1. **Leave = full re-mint.** Any player leaving still clears every proxy (no
+   per-owner clear); the remaining players' streams re-mint them. Expect a
+   short hitch when someone leaves a 3-4 player game.
+2. **Performance** with 4 interest spheres and 3 joins' streams relayed by the
+   host (bandwidth on the host's upload roughly doubles per extra join).
+3. **Host-authoritative world NPCs** (presence authority off) were the default
+   before v0.47; joins far from the host may see NPCs around them driven from
+   the host's copy. That is the trade made for a safe 3-4 player mode.
+4. **Regression harness** (`scripts/`) drives two clients; extend it to 3-4.
 
 ## Tests
 
@@ -78,4 +79,7 @@ Found while reading the code. None of these affect 2-player sessions.
   no-relay of host-addressed requests, spoofing, leave, slot reuse, session
   full, and the 2-player default.
 * `src/prototest`: wire sizes, the relay table, author-id offsets, per-player
-  squad tabs, the per-player wallet ack.
+  squad tabs, the per-player wallet ack, speed votes, clock brake, camera
+  hints, per-sender row guard.
+* `tools/prototest_native/run.sh`: runs the pure prototest sections with gcc
+  (no Windows needed).

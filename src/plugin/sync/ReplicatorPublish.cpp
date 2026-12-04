@@ -1237,6 +1237,10 @@ void Replicator::syncCamHint(GameWorld* gw, Inbound& in, NetLink& net, u32 owner
     // anchor set rather than pinning interest forever.
     std::deque<InboundCamHint> got;
     in.drainCamHints(got);
+    // Protocol 56: one slot per player, so with several joins NPC interest
+    // follows every player's camera rather than whoever hinted last.
+    for (std::deque<InboundCamHint>::iterator it = got.begin(); it != got.end(); ++it)
+        peerCams_.set(it->ownerId, it->pkt.x, it->pkt.y, it->pkt.z, now);
     if (!got.empty()) {
         const CamHintPacket& p = got.back().pkt;
         peerCam_[0] = p.x; peerCam_[1] = p.y; peerCam_[2] = p.z;
@@ -1252,6 +1256,9 @@ void Replicator::syncCamHint(GameWorld* gw, Inbound& in, NetLink& net, u32 owner
     }
     bool fresh = (peerCamMs_ != 0) && (now - peerCamMs_) <= 3000;
     engine::setPeerCamHint(fresh, peerCam_[0], peerCam_[1], peerCam_[2]);
+    float cams[3 * 3];
+    unsigned int nCams = peerCams_.fresh(now, 3000, cams, 3);
+    engine::setPeerCamHints(nCams, cams);
 }
 
 

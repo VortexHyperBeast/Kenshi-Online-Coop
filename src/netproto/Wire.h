@@ -148,6 +148,8 @@ struct WelcomePacket {
     u8  type;     // = PKT_WELCOME
     u16 version;  // host's PROTOCOL_VERSION (client re-checks)
     u32 playerId; // id the host assigned to this client
+    u8  maxPlayers; // protocol 56: the host's session size (2..MAX_PLAYERS), so a
+                    // join knows whether it is in a classic or a 3-4 player game
 };
 
 // A reliable one-shot transition. 'subject' is the hand the event happened TO; the

@@ -27,6 +27,7 @@
 #include "../core/Inbound.h"
 #include "../net/NetLink.h"
 #include "SyncContext.h" // Phase 6: per-tick channel call environment
+#include "../core/PerPlayer.h" // protocol 56: per-player votes / clocks / cams / seq guards
 #include "SyncTuning.h"  // Phase 6d: owned per-channel send-cadence tunables
 
 class GameWorld;
@@ -1094,6 +1095,7 @@ private:
     // dropped from the anchor set rather than pinning interest forever).
     unsigned long             camHintSendMs_; // join: last hint send
     float                     peerCam_[3];    // host: latest peer camera center
+    PeerCams                  peerCams_;      // protocol 56: latest camera per player
     unsigned long             peerCamMs_;     // host: its arrival time (0 = none)
     std::set<Key>             censusHands_;   // join: latest existence set
     // Whose claim censusHands_ is. Under presence authority a census only
@@ -1956,8 +1958,8 @@ private:
     // seqSeen    = newest per-sender seq applied (stale-row guard).
     struct FacRow {
         float known; float lastSendVal; unsigned long lastSendMs;
-        u32 seqSeen; bool seeded;
-        FacRow() : known(0), lastSendVal(0), lastSendMs(0), seqSeen(0), seeded(false) {}
+        u32 seqSeen; bool seeded; u32 seqFrom;
+        FacRow() : known(0), lastSendVal(0), lastSendMs(0), seqSeen(0), seeded(false), seqFrom(0) {}
     };
     std::map<std::string, FacRow> facRows_;
     u32           facSeqOut_;
@@ -1969,9 +1971,9 @@ private:
     // seqSeen = stale-row guard).
     struct DoorRow {
         int knownOpen; int knownLocked; unsigned long lastSendMs;
-        u32 seqSeen; bool seeded;
+        u32 seqSeen; bool seeded; u32 seqFrom;
         DoorRow() : knownOpen(-1), knownLocked(-1), lastSendMs(0),
-                    seqSeen(0), seeded(false) {}
+                    seqSeen(0), seeded(false), seqFrom(0) {}
     };
     std::map<Key, DoorRow> doorRows_;
     u32           doorSeqOut_;
@@ -2034,9 +2036,9 @@ private:
     // index) - the protocol-26 DoorRow shape on the translated identity.
     struct BdoorRow {
         int knownOpen; int knownLocked; unsigned long lastSendMs;
-        u32 seqSeen; bool seeded;
+        u32 seqSeen; bool seeded; u32 seqFrom;
         BdoorRow() : knownOpen(-1), knownLocked(-1), lastSendMs(0),
-                     seqSeen(0), seeded(false) {}
+                     seqSeen(0), seeded(false), seqFrom(0) {}
     };
     std::map<std::pair<Key, int>, BdoorRow> bdoorRows_;
     u32           bdoorSeqOut_;
@@ -2096,8 +2098,9 @@ private:
         bool sent;
         bool applied;
         int  knownOwned;
+        u32  seqFrom;
         DeedRow() : lastSendMs(0), seqSeen(0), sent(false), applied(false),
-                    knownOwned(-1) {}
+                    knownOwned(-1), seqFrom(0) {}
     };
     std::map<Key, DeedRow> deedRows_;
     u32           deedSeqOut_;
@@ -2123,8 +2126,8 @@ private:
         FixOut() : lastSendMs(0), sent(false) {}
     };
     struct FixtureRow {
-        unsigned int hand[5]; bool resolved; u32 seqSeen; unsigned long lastMissMs;
-        FixtureRow() : resolved(false), seqSeen(0), lastMissMs(0) {
+        unsigned int hand[5]; bool resolved; u32 seqSeen; unsigned long lastMissMs; u32 seqFrom;
+        FixtureRow() : resolved(false), seqSeen(0), lastMissMs(0), seqFrom(0) {
             hand[0] = hand[1] = hand[2] = hand[3] = hand[4] = 0;
         }
     };
@@ -2519,13 +2522,15 @@ private:
     // can pause, both must raise"). -1 = not yet known.
     float         speedLastApplied_;   // what WE last wrote (own-write vs user-click detector)
     float         speedMyReq_;         // this client's current request
-    float         speedPeerReq_;       // host only: the join's latest request (-1 = none yet)
+    float         speedPeerReq_;       // host only: min of the joins' latest requests (-1 = none yet)
     bool          speedCombatCap_;     // false = do NOT pin to 1x while fighting
     bool          speedMyCombat_;      // own-squad in-combat flag (~1 Hz sample)
-    bool          speedPeerCombat_;    // host only: the join's reported combat bit
+    bool          speedPeerCombat_;    // host only: any join's reported combat bit
+    SpeedVotes    speedVotes_;         // host only (protocol 56): each join's request + combat bit
     float         speedLastSet_;       // host: last broadcast effective; join: last received
     u32           speedSeqOut_;        // per-sender monotonic seq for REQ/SET we send
-    u32           speedSeqSeen_;       // newest seq accepted from the peer (stale guard)
+    u32           speedSeqSeen_;       // unused since protocol 56 (see speedSeq_)
+    PeerSeqGuard  speedSeq_;           // newest seq accepted per sender (stale guard)
     unsigned long speedLastSendMs_;    // last REQ (join) / SET (host) send, safety resend
     unsigned long speedCombatSampleMs_;// last own-combat sample time
     unsigned long speedCombatHoldMs_;  // last time own-squad combat read TRUE (cap hysteresis)
@@ -2538,7 +2543,9 @@ private:
     float         timeSlew_;          // local slew: join >= 1 (catch up),
                                       //   host <= 1 (be caught)
     u32           timeSeqOut_;        // monotonic seq for the PKT_TIME we send
-    u32           timeSeqSeen_;       // newest peer sample seq applied
+    u32           timeSeqSeen_;       // unused since protocol 56 (see timeSeq_)
+    PeerSeqGuard  timeSeq_;           // newest sample seq applied per sender
+    PeerClockReports timeJoins_;      // host (protocol 56): each join's latest clock
     unsigned long timeLastSendMs_;    // last clock broadcast/report
     unsigned long timeLastLogMs_;     // offset/brake log throttle
     // The engine speed the slewed value was derived from; lets the enforcement

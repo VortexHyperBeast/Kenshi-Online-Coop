@@ -779,7 +779,7 @@ void Replicator::applyFactions(const SyncContext& ctx) {
         const FactionPacket& p = it->pkt;
         if (p.sid[0] == '\0') continue;
         FacRow& fr = facRows_[std::string(p.sid)];
-        if (!sync::gateSeqAccept(fr.seqSeen, p.seq)) continue; // stale/dup row
+        if (!sync::gateSeqAcceptFrom(fr.seqSeen, fr.seqFrom, it->ownerId, p.seq)) continue; // stale/dup row
         fr.seqSeen = p.seq;
         float us = -999.0f, them = -999.0f;
         engine::readRelationBySid(gw, p.sid, &us, &them);
@@ -870,7 +870,7 @@ void Replicator::applyDoors(const SyncContext& ctx) {
         Key k; k.t = p.hand[0]; k.c = p.hand[1]; k.cs = p.hand[2];
         k.i = p.hand[3]; k.s = p.hand[4];
         DoorRow& dr = doorRows_[k];
-        if (!sync::gateSeqAccept(dr.seqSeen, p.seq)) continue; // stale/dup row
+        if (!sync::gateSeqAcceptFrom(dr.seqSeen, dr.seqFrom, it->ownerId, p.seq)) continue; // stale/dup row
         dr.seqSeen = p.seq;
         // Updating the baseline FIRST is the echo guard: the local change this
         // write causes must not be re-detected as ours next sample.
@@ -1295,7 +1295,7 @@ void Replicator::applyDeeds(const SyncContext& ctx) {
         Key k; k.t = p.hand[0]; k.c = p.hand[1]; k.cs = p.hand[2];
         k.i = p.hand[3]; k.s = p.hand[4];
         DeedRow& dr = deedRows_[k];
-        if (!sync::gateSeqAccept(dr.seqSeen, p.seq)) continue; // stale/dup row
+        if (!sync::gateSeqAcceptFrom(dr.seqSeen, dr.seqFrom, it->ownerId, p.seq)) continue; // stale/dup row
         dr.seqSeen = p.seq;
         int want = p.owned ? 1 : 0;
         if (dr.applied && dr.knownOwned == want) continue; // converged; resend no-op
@@ -1397,7 +1397,7 @@ void Replicator::applyFixtures(const SyncContext& ctx) {
         Key k; k.t = p.hand[0]; k.c = p.hand[1]; k.cs = p.hand[2];
         k.i = p.hand[3]; k.s = p.hand[4];
         FixtureRow& fr = fixtureMap_[k];
-        if (!sync::gateSeqAccept(fr.seqSeen, p.seq)) continue; // stale/dup row
+        if (!sync::gateSeqAcceptFrom(fr.seqSeen, fr.seqFrom, it->ownerId, p.seq)) continue; // stale/dup row
         fr.seqSeen = p.seq;
         if (fr.resolved) continue; // identity is permanent; resends are no-ops
 
@@ -1967,7 +1967,7 @@ void Replicator::applyBuildDoors(const SyncContext& ctx) {
                 localHand = pit->second.localHand;
         }
         BdoorRow& row = bdoorRows_[std::make_pair(k, (int)p.doorIndex)];
-        if (!sync::gateSeqAccept(row.seqSeen, p.seq)) continue; // stale/dup row
+        if (!sync::gateSeqAcceptFrom(row.seqSeen, row.seqFrom, it->ownerId, p.seq)) continue; // stale/dup row
         row.seqSeen = p.seq;
         // Updating the baseline FIRST is the echo guard: the local change this
         // write causes must not be re-detected as ours next sample.
@@ -2285,29 +2285,32 @@ void Replicator::syncSpeed(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerId
         b[sizeof(b) - 1] = '\0'; coop::logLine(b);
     }
 
-    // Drain peer speed packets: the host keeps the join's latest REQUEST; the
+    // Drain peer speed packets: the host keeps each join's latest REQUEST; the
     // join applies the host's arbitrated SET. The reliable channel is ordered,
     // but the seq guard keeps a (theoretical) stale packet from rolling back.
+    // Protocol 56: one request and one seq guard PER PLAYER - a single slot let
+    // the last speaker overwrite the others and compared one player's seqs
+    // against another's.
     std::deque<InboundSpeed> got;
     in.drainSpeed(got);
     for (std::deque<InboundSpeed>::iterator it = got.begin(); it != got.end(); ++it) {
         const SpeedPacket& p = it->pkt;
-        if (p.seq != 0 && speedSeqSeen_ != 0 && (long)(p.seq - speedSeqSeen_) <= 0)
-            continue;
-        speedSeqSeen_ = p.seq;
+        if (!speedSeq_.accept(it->ownerId, p.seq)) continue;
         bool pkPaused = (p.flags & SPEED_PAUSED) != 0 || p.speed <= EPS;
         if (p.type == (u8)PKT_SPEED_REQ && isHost) {
             float req = pkPaused ? 0.0f : p.speed;
             bool  cmb = (p.flags & SPEED_IN_COMBAT) != 0;
-            if (speedPeerReq_ < 0.0f || fabs(req - speedPeerReq_) > EPS ||
-                cmb != speedPeerCombat_) {
+            const float prevReq = speedVotes_.get(it->ownerId);
+            if (prevReq < 0.0f || fabs(req - prevReq) > EPS ||
+                cmb != speedVotes_.getCombat(it->ownerId)) {
                 char b[112]; _snprintf(b, sizeof(b) - 1,
                     "[speed] REQ RECV owner=%u mult=%.2f paused=%d combat=%d",
                     (unsigned)it->ownerId, req, pkPaused ? 1 : 0, cmb ? 1 : 0);
                 b[sizeof(b) - 1] = '\0'; coop::logLine(b);
             }
-            speedPeerReq_    = req;
-            speedPeerCombat_ = cmb;
+            speedVotes_.set(it->ownerId, req, cmb);
+            speedPeerReq_    = speedVotes_.minReq();   // == that join's with one join
+            speedPeerCombat_ = speedVotes_.anyCombat();
         } else if (p.type == (u8)PKT_SPEED_SET && !isHost) {
             // QUIET apply: drives the sim to the arbitrated effective without
             // touching the UI buttons - they keep showing this player's VOTE.
@@ -2450,18 +2453,23 @@ void Replicator::syncTime(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerId,
         // join's, which is the same magnitude as the divergence the census park
         // and walk-converge bands spend the whole town correcting. A clock gap
         // is a position gap everywhere at once.
-        const TimePacket* jn = 0;
+        // Protocol 56: keep every join's latest report (per-player seq guard)
+        // and brake for the one furthest behind. Reports older than a few
+        // seconds are ignored so a player who went quiet cannot hold the brake.
+        // With one join this is exactly "that join's newest report".
+        bool fresh = false;
         for (std::deque<InboundTime>::iterator it = got.begin();
              it != got.end(); ++it) {
-            if (timeSeqSeen_ != 0 && (long)(it->pkt.seq - timeSeqSeen_) <= 0)
-                continue;
-            timeSeqSeen_ = it->pkt.seq;
-            jn = &it->pkt;
+            if (!timeSeq_.accept(it->ownerId, it->pkt.seq)) continue;
+            timeJoins_.set(it->ownerId, it->pkt.gameHours, now);
+            fresh = true;
         }
-        if (jn && timeBrake_) {
+        double joinH = -1.0;
+        const unsigned long REPORT_MAX_AGE_MS = 5000;
+        if (fresh && timeBrake_ && timeJoins_.slowest(now, REPORT_MAX_AGE_MS, &joinH)) {
             double localH = -1.0;
             if (engine::readGameClock(gw, &localH, 0) && localH >= 0.0) {
-                double lag = localH - jn->gameHours; // >0 = the join is BEHIND
+                double lag = localH - joinH; // >0 = the slowest join is BEHIND
                 // How much catch-up the join can still muster on its own,
                 // computed rather than reported: its slew caps at 2x and
                 // slewedEffective clamps the product at 5x, so the consensus
@@ -2499,7 +2507,7 @@ void Replicator::syncTime(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerId,
                     char b[176]; _snprintf(b, sizeof(b) - 1,
                         "[time] BRAKE lag=%.4fgh slew=%.2f head=%.2f eff=%.2f "
                         "local=%.5f join=%.5f",
-                        lag, timeSlew_, head, eff, localH, jn->gameHours);
+                        lag, timeSlew_, head, eff, localH, joinH);
                     b[sizeof(b) - 1] = '\0'; coop::logLine(b);
                 }
             }
@@ -2524,8 +2532,7 @@ void Replicator::syncTime(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerId,
     // next 1 Hz sample re-measures what the slew achieved.
     const TimePacket* newest = 0;
     for (std::deque<InboundTime>::iterator it = got.begin(); it != got.end(); ++it) {
-        if (timeSeqSeen_ != 0 && (long)(it->pkt.seq - timeSeqSeen_) <= 0) continue;
-        timeSeqSeen_ = it->pkt.seq;
+        if (!timeSeq_.accept(it->ownerId, it->pkt.seq)) continue;
         newest = &it->pkt;
     }
     if (!newest) return;

@@ -92,6 +92,8 @@ static void fourPlayers() {
     CHECK("join C admitted", waitId(all, 4, c, 5000));
     pumpAll(all, 4, 500);
     std::printf("    ids: A=%u B=%u C=%u\n", a.net.localId(), b.net.localId(), c.net.localId());
+    CHECK("joins learn the session size (4) from the WELCOME",
+          a.net.sessionSize() == 4 && b.net.sessionSize() == 4 && c.net.sessionSize() == 4);
     CHECK("ids are 1,2,3 in join order",
           a.net.localId() == 1 && b.net.localId() == 2 && c.net.localId() == 3);
     std::set<u32> hs; hs.insert(1); hs.insert(2); hs.insert(3);
@@ -181,6 +183,7 @@ static void twoPlayers() {
     a.net.startClient("127.0.0.1", PORT, &a.in);
     CHECK("join A admitted", waitId(all, 2, a, 5000));
     CHECK("A is id 1", a.net.localId() == 1);
+    CHECK("A learns the classic session size (2)", a.net.sessionSize() == 2);
     b.net.startClient("127.0.0.1", PORT, &b.in);
     pumpAll(all, 3, 1500);
     CHECK("a 3rd player is refused by default", b.net.localId() == 0);
