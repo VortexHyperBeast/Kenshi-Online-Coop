@@ -205,6 +205,14 @@ void setPeerCamHint(bool valid, float x, float y, float z);
 // where THEY are looking rather than about the merged anchor set. False when no
 // fresh hint has arrived.
 bool peerCamAnchor(float out[3]);
+// Protocol 56: the fresh camera hints of ALL other players (most recent first,
+// up to 3 x,y,z triples), replacing the single hint for interestCenters. With
+// one other player this is the same as setPeerCamHint. count 0 clears.
+void setPeerCamHints(unsigned int count, const float* xyz);
+// Protocol 56: how many squad-tab leaders get their own interest sphere (one
+// per player). Default 2 = the classic session; the plugin sets the session
+// size. The total stays capped at 4 anchors: leaders first, then cameras.
+void setInterestTabCap(unsigned int n);
 // KENSHICOOP_CAM_INTEREST master enable: when off, interestCenters ignores
 // the camera anchors (squad-tab leaders only - the pre-43 behavior).
 void setCamInterest(bool on);

@@ -1804,6 +1804,21 @@ void Replicator::applyTransfers(GameWorld* gw, Inbound& in, NetLink& net, u32 lo
         // Keep the transfer detector blind to the relocation we just made.
         xferRebase(gw, sk);
         xferRebase(gw, dk);
+        // Protocol 56: in a 3-4 player session a join's intent reaches every
+        // other client through the host relay. Each one still moves its own
+        // copy, but only a party to the transfer answers: the host (as with
+        // two players) and a join that owns one end. A bystander join's verdict
+        // would describe a copy nobody authors, and the author settles on the
+        // FIRST answer it gets. With two players nothing changes.
+        const bool bystander = (localId != 0) && (p.ownerId != 0) && !srcOwn && !dstOwn &&
+                               net.sessionSize() > 2;
+        if (bystander) {
+            char b[200]; _snprintf(b, sizeof(b) - 1,
+                "[xfer] APPLY id=%u from=%u sid='%s' qty=%u moved=%d fab=%d (bystander, no ack)",
+                p.xferId, p.ownerId, p.stringID, (unsigned)p.quantity, moved, fab);
+            b[sizeof(b) - 1] = '\0'; coop::logLine(b);
+            continue;
+        }
         // Protocol 50: answer. The author cannot know any of this - only the
         // receiver knows whether its own copy of the source actually held the
         // item - so state it rather than let a deadline stand in for it.

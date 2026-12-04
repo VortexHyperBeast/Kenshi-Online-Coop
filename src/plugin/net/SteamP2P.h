@@ -12,9 +12,11 @@
 // via enet_set_socket_hooks() (patch 0002), so every ENet datagram rides one
 // unreliable Steam P2P packet on channel 0. UDP stays the default transport.
 //
-// Two-player assumption (mirrors NetLink): ONE tunnel peer, configured up front
-// with the other player's steamid64 (two-code exchange; sending to a SteamID
-// implicitly accepts its inbound session, so no Steam callback plumbing needed).
+// Peers (protocol 56): a JOIN tunnels to ONE peer, the host, configured up front
+// with its steamid64 (two-code exchange; sending to a SteamID implicitly accepts
+// its inbound session, so no Steam callback plumbing needed). A HOST starts with
+// its first friend (setPeer) and adds more with addPeer as they arrive through
+// the lobby, up to MAX_PLAYERS-1; each gets its own fake ENet address.
 //
 // Threading: init()/setPeer()/setPingPeer() are called on the main thread before
 // the net thread launches; the ENet hooks and tick() run on the net thread. The
@@ -39,6 +41,11 @@ SteamId selfId();
 // and allows Valve-relay fallback. Call before the net thread starts.
 void setPeer(SteamId id);
 
+// HOST: add another tunnel peer (a friend who entered our lobby) without
+// restarting the session. Safe to call while the net thread runs. Returns false
+// if Steam isn't ready or every slot is taken; true if added or already present.
+bool addPeer(SteamId id);
+
 // Accept an inbound P2P session from a specific SteamID. Used by the Steam
 // invite layer's P2PSessionRequest_t callback so a session opens even if the
 // request arrives before setPeer() pre-accepts it. No-op until init() succeeds.
@@ -59,7 +66,7 @@ void tick();
 bool installEnetHooks(int port);
 void removeEnetHooks();
 
-// Close the P2P sessions (peer + ping peer).
+// Close the P2P sessions (all tunnel peers + ping peer) and clear the peer list.
 void shutdown();
 
 } // namespace steamp2p

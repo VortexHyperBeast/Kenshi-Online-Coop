@@ -4,7 +4,7 @@
 // to read out and type 17-digit SteamIDs. This module layers Steam's native
 // invite flow on top of the SAME P2P tunnel so nobody types an ID:
 //
-//   HOST : creates a 2-player friends-only Steam lobby, then opens the Steam
+//   HOST : creates a friends-only Steam lobby (maxPlayers members), then opens the Steam
 //          overlay's invite dialog. When the friend accepts and enters the lobby
 //          the host learns their SteamID from lobby membership and connects.
 //   JOIN : Steam delivers GameLobbyJoinRequested when the friend clicks the
@@ -70,6 +70,12 @@ const char* status();
 
 // Leave any lobby and clear invite state (called on disconnect / teardown).
 void reset();
+
+// Session size for the host's lobby (protocol 56): total players including the
+// host, clamped to [2, MAX_PLAYERS]. The FIRST friend to enter the lobby starts
+// the host session (as before); later friends are added to the running session's
+// Steam tunnel (steamp2p::addPeer) without a restart. Default 2. Main thread.
+void setMaxMembers(int n);
 
 } // namespace steaminvite
 } // namespace coop

@@ -423,6 +423,7 @@ void Replicator::syncSpawns(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerI
                 engine::detachFromTownAI(twin);
                 engine::clearGoals(twin);
                 proxyByKey_[k] = twin;
+                proxyAuthor_[k] = it->ownerId;
                 ++adoptedThisTick;
                 ++censusAdopts_;
                 lifeSet(k, LIFE_RESOLVED, "adopt");
@@ -579,6 +580,7 @@ void Replicator::syncSpawns(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerI
         }
         proxyByKey_[k] = proxy;
         mintedBodies_.insert(proxy);
+        proxyAuthor_[k] = it->ownerId;
         ++mintedThisTick;
         lifeSet(k, LIFE_RESOLVED, "mint");
         // Dead on arrival: latch the down state now (the same reliable-latch
@@ -1062,7 +1064,7 @@ void Replicator::rekeyPeerBody(GameWorld* gw, const Key& oldK, const Key& newK,
         // destination tab and pins the actual local hand OWNED so publishOwned
         // streams it; the drive teardown after that clears any residual stream
         // state for an immediate control hand-off.
-        if (!destOwned) proxyByKey_[newK] = c;
+        if (!destOwned) { proxyByKey_[newK] = c; proxyAuthor_.erase(newK); }
         forceReqHands_.erase(newK); // bound - no force-REQ needed
         if (!destOwned) lifeSet(newK, LIFE_RESOLVED, "rekey");
         // Recruit audit (Ruka diagnosis): the body is now bound + host-driven,

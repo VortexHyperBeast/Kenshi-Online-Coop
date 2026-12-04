@@ -3,7 +3,8 @@
 // The ownership partition decides which squad tabs a peer controls locally and
 // streams (its own) versus drives from the peer's stream. Host owns tab {0},
 // join owns {1} by default; an explicit KENSHICOOP_OWN_SQUAD/OWN_RANK env
-// override wins. This logic is shared by:
+// override wins. With 3-4 players (protocol 56) join N owns tab {N}, so the
+// host's save needs one squad tab per player. This logic is shared by:
 //   * Config.cpp   - initial resolution at load
 //   * Plugin.cpp   - re-resolution when the F2 panel switches role mid-session
 //   * prototest    - the no-game unit layer that guards the role-switch fix
@@ -37,13 +38,19 @@ inline bool parseRankList(const std::string& csv, std::set<unsigned int>& out) {
 
 // Resolve the ownership ranks a session should hold for a given role.
 //   fromEnv == true : ranks came from an explicit env override - preserve them.
-//   fromEnv == false: use the role default (host owns {0}, join owns {1}).
+//   fromEnv == false: use the role default: host owns {0}; a join owns the tab
+//                     matching its player id ({1} for the classic 2-player
+//                     session, {2}/{3} for the 3rd/4th player). joinId is only
+//                     known once the host's WELCOME arrives; before that (and for
+//                     any id outside 1..3) the join assumes {1}.
 // Safe to call repeatedly; on a role switch the default is recomputed so the
 // client can never keep the host's rank (see the header note above).
-inline void resolveOwnRanks(std::set<unsigned int>& ranks, bool isHost, bool fromEnv) {
+inline void resolveOwnRanks(std::set<unsigned int>& ranks, bool isHost, bool fromEnv,
+                            unsigned int joinId = 1u) {
     if (fromEnv) return;
     ranks.clear();
-    ranks.insert(isHost ? 0u : 1u);
+    if (isHost) { ranks.insert(0u); return; }
+    ranks.insert((joinId >= 1u && joinId <= 3u) ? joinId : 1u);
 }
 
 } // namespace coop

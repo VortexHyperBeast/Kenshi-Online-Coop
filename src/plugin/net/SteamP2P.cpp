@@ -2,6 +2,7 @@
 
 #include "SteamP2P.h"
 #include "../CoopLog.h"
+#include "../../netproto/Wire.h" // MAX_PLAYERS
 
 #include <windows.h>
 #include <enet/enet.h>
@@ -62,13 +63,34 @@ UserBLoggedOnFn   g_loggedOn    = 0;
 
 bool    g_ready    = false;
 SteamId g_selfId   = 0;
-SteamId g_peer     = 0; // tunnel peer (channel 0)
+// Tunnel peers (channel 0), protocol 56. A JOIN has exactly one (the host, slot
+// 0). A HOST has one per admitted friend, up to MAX_PLAYERS-1. Written on the main
+// thread (setPeer/addPeer/shutdown) and read by the ENet hooks on the net thread,
+// so each slot is a 64-bit volatile updated with InterlockedExchange64 (aligned
+// 64-bit reads are atomic on x64). Slot k is reported to ENet as "1.0.0.(k+1)",
+// so ENet sees each friend as a distinct address and gives each its own peer.
+const int TUNNEL_SLOTS = (int)coop::MAX_PLAYERS - 1;
+volatile LONGLONG g_peers[TUNNEL_SLOTS] = {0};
+SteamId firstPeer() { return (SteamId)g_peers[0]; } // the first / only partner
 SteamId g_pingPeer = 0; // spike peer (channel 1)
 
 // Fake identity the tunnel reports to ENet: "1.0.0.1":port. ENetAddress.host is
 // a raw in_addr (network byte order); on little-endian x64 the u32 0x01000001
 // is the byte sequence {1,0,0,1}.
 const enet_uint32 FAKE_HOST = 0x01000001u;
+
+// Slot <-> fake address. The last octet is the high byte of the in_addr u32.
+enet_uint32 slotHost(int slot) { return FAKE_HOST + ((enet_uint32)slot << 24); }
+int hostSlot(enet_uint32 host) {
+    if ((host & 0x00FFFFFFu) != (FAKE_HOST & 0x00FFFFFFu)) return -1;
+    int slot = (int)(host >> 24) - 1;
+    return (slot >= 0 && slot < TUNNEL_SLOTS) ? slot : -1;
+}
+int peerSlot(SteamId id) {
+    if (id == 0) return -1;
+    for (int k = 0; k < TUNNEL_SLOTS; ++k) if ((SteamId)g_peers[k] == id) return k;
+    return -1;
+}
 unsigned short    g_fakePort = 27800;
 
 // Net-thread-only diagnostics state.
@@ -88,8 +110,9 @@ void steamLog(const char* msg) {
 }
 
 // ---- ENet socket hooks (net thread only) -------------------------------------
-// One fake socket handle; every send goes to g_peer, every receive must come
-// from g_peer. The ENetAddress is fabricated so ENet's single-peer routing works.
+// One fake socket handle; every send goes to the tunnel peer behind the fake
+// address ENet targets, and every receive must come from a tunnel peer, which is
+// reported as that peer's fake address so ENet routes it to the right ENetPeer.
 
 const ENetSocket FAKE_SOCKET = (ENetSocket)0x51EAD;
 
@@ -108,14 +131,18 @@ int ENET_CALLBACK hookSend(ENetSocket s, const ENetAddress* address,
     unsigned char buf[4096];
     unsigned int  len = 0;
     size_t i;
-    (void)s; (void)address; // single peer: the fake address is ignored
-    if (!g_ready || g_peer == 0) return -1;
+    (void)s;
+    if (!g_ready) return -1;
+    // Route by the fake address ENet is sending to (slot 0 when absent).
+    const int slot = (address != 0) ? hostSlot(address->host) : 0;
+    const SteamId to = (slot >= 0) ? (SteamId)g_peers[slot] : 0;
+    if (to == 0) return -1;
     for (i = 0; i < bufferCount; ++i) {
         if (len + buffers[i].dataLength > sizeof(buf)) return -1;
         std::memcpy(buf + len, buffers[i].data, buffers[i].dataLength);
         len += (unsigned int)buffers[i].dataLength;
     }
-    if (!g_send(g_iface, g_peer, buf, len, SEND_UNRELIABLE, CH_TUNNEL)) return -1;
+    if (!g_send(g_iface, to, buf, len, SEND_UNRELIABLE, CH_TUNNEL)) return -1;
     return (int)len;
 }
 
@@ -128,8 +155,9 @@ int ENET_CALLBACK hookReceive(ENetSocket s, ENetAddress* address,
     if (!g_ready || bufferCount < 1) return 0;
     if (!g_isAvail(g_iface, &avail, CH_TUNNEL)) return 0;
     if (!g_read(g_iface, buf, sizeof(buf), &got, &sender, CH_TUNNEL)) return 0;
-    if (sender != g_peer) {
-        // Someone else sent to us (not our configured co-op partner): drop.
+    const int slot = peerSlot(sender);
+    if (slot < 0) {
+        // Someone else sent to us (not a configured / lobby-admitted partner): drop.
         if (!g_loggedStraySender) {
             g_loggedStraySender = true;
             char b[96];
@@ -142,7 +170,7 @@ int ENET_CALLBACK hookReceive(ENetSocket s, ENetAddress* address,
     if (got > buffers[0].dataLength) return -2; // oversized (like WSAEMSGSIZE)
     std::memcpy(buffers[0].data, buf, got);
     if (address != 0) {
-        address->host = FAKE_HOST;
+        address->host = slotHost(slot);
         address->port = g_fakePort;
     }
     if (!g_loggedFirstRecv) {
@@ -324,7 +352,8 @@ bool ready()      { return g_ready; }
 SteamId selfId()  { return g_selfId; }
 
 void setPeer(SteamId id) {
-    g_peer = id;
+    for (int k = 1; k < TUNNEL_SLOTS; ++k) InterlockedExchange64(&g_peers[k], 0);
+    InterlockedExchange64(&g_peers[0], (LONGLONG)id);
     if (g_ready && id != 0) {
         g_accept(g_iface, id); // proactive accept (two-code exchange, no callbacks)
         char b[96];
@@ -332,6 +361,23 @@ void setPeer(SteamId id) {
         b[sizeof(b) - 1] = '\0';
         steamLog(b);
     }
+}
+
+bool addPeer(SteamId id) {
+    if (!g_ready || id == 0) return false;
+    if (peerSlot(id) >= 0) return true; // already tunnelled
+    for (int k = 0; k < TUNNEL_SLOTS; ++k) {
+        if ((SteamId)g_peers[k] != 0) continue;
+        InterlockedExchange64(&g_peers[k], (LONGLONG)id);
+        g_accept(g_iface, id);
+        char b[112];
+        _snprintf(b, sizeof(b) - 1, "tunnel peer slot %d = %llu (session pre-accepted)", k, id);
+        b[sizeof(b) - 1] = '\0';
+        steamLog(b);
+        return true;
+    }
+    steamLog("addPeer: all tunnel slots in use; friend not added");
+    return false;
 }
 
 void accept(SteamId id) {
@@ -360,14 +406,14 @@ void tick() {
     // Session-state transitions, logged at most every ~1 s (and only on change).
     if (now - g_lastStateTick >= 1000) {
         g_lastStateTick = now;
-        SteamId watch = (g_peer != 0) ? g_peer : g_pingPeer;
+        SteamId watch = (firstPeer() != 0) ? firstPeer() : g_pingPeer;
         if (watch != 0) logSessionState(watch);
     }
     if (g_pingPeer != 0) spikeTick();
 }
 
 bool installEnetHooks(int port) {
-    if (!g_ready || g_peer == 0) return false;
+    if (!g_ready || firstPeer() == 0) return false;
     g_fakePort = (unsigned short)port;
     std::memset(&g_hooks, 0, sizeof(g_hooks));
     g_hooks.socket_create  = &hookCreate;
@@ -387,8 +433,12 @@ void removeEnetHooks() {
 
 void shutdown() {
     if (!g_ready) return;
-    if (g_peer != 0)     g_close(g_iface, g_peer);
-    if (g_pingPeer != 0 && g_pingPeer != g_peer) g_close(g_iface, g_pingPeer);
+    for (int k = 0; k < TUNNEL_SLOTS; ++k) {
+        const SteamId p = (SteamId)g_peers[k];
+        if (p != 0) g_close(g_iface, p);
+        InterlockedExchange64(&g_peers[k], 0);
+    }
+    if (g_pingPeer != 0 && peerSlot(g_pingPeer) < 0) g_close(g_iface, g_pingPeer);
 }
 
 } // namespace steamp2p

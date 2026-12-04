@@ -33,6 +33,7 @@
 #include "../plugin/core/Inbound.h" // Phase 0 queue-lifecycle fixes (header-only)
 #include "../plugin/game/EngineFaults.h" // Phase 5c: fault throttle (pure inline)
 #include "../plugin/game/EngineCaps.h"   // Phase 5d: capability registry (pure inline)
+#include "../plugin/core/PerPlayer.h"     // protocol 56: per-player votes/clocks/cams/seq
 #include "../plugin/sync/ChangeGate.h"   // Phase 6: change-gated send/accept policy
 #include "../plugin/sync/SaveXfer.h"     // Part A: real save-transfer receiver end-to-end
 
@@ -73,7 +74,7 @@ static int g_total  = 0;
 static void testSizes() {
     std::printf("== wire struct sizes (the packed contract both clients memcpy) ==\n");
     CHECK_EQ("sizeof(HelloPacket)",             sizeof(HelloPacket),             4);
-    CHECK_EQ("sizeof(WelcomePacket)",           sizeof(WelcomePacket),           7);
+    CHECK_EQ("sizeof(WelcomePacket)",           sizeof(WelcomePacket),           8); // v56: +maxPlayers
     CHECK_EQ("sizeof(EventPacket)",             sizeof(EventPacket),             54);
     CHECK_EQ("sizeof(EntityState)",             sizeof(EntityState),             79);
     CHECK_EQ("sizeof(EntityBatchHeader)",       sizeof(EntityBatchHeader),       14); // v35: +sendMs; v44: +epoch
@@ -96,7 +97,7 @@ static void testSizes() {
     CHECK_EQ("sizeof(StealthPacket)",           sizeof(StealthPacket),           427);
     CHECK_EQ("sizeof(SpawnReqPacket)",          sizeof(SpawnReqPacket),          25);
     CHECK_EQ("sizeof(SpawnInfoPacket)",         sizeof(SpawnInfoPacket),         143);
-    CHECK_EQ("sizeof(MoneyPacket)",             sizeof(MoneyPacket),             13);
+    CHECK_EQ("sizeof(MoneyPacket)",             sizeof(MoneyPacket),             13 + 4 * MAX_PLAYERS); // v56: +ackSeqBy[]
     CHECK_EQ("sizeof(MoneyDeltaPacket)",        sizeof(MoneyDeltaPacket),        13);
     CHECK_EQ("sizeof(FactionPacket)",           sizeof(FactionPacket),           61);
     CHECK_EQ("sizeof(TimePacket)",              sizeof(TimePacket),              17);
@@ -310,8 +311,11 @@ static void testSizes() {
     CHECK_EQ("EVT_SQUAD_MOVE id", (int)EVT_SQUAD_MOVE, 11);
     CHECK("EVT_SQUAD_MOVE distinct", EVT_SQUAD_MOVE != EVT_RECRUIT &&
           EVT_SQUAD_MOVE != EVT_NONE && EVT_SQUAD_MOVE != EVT_EXIT_FURNITURE);
-    CHECK_EQ("PROTOCOL_VERSION (v55: runtime-fixture identity)",
-             (int)PROTOCOL_VERSION, 55);
+    CHECK_EQ("PROTOCOL_VERSION (v56: player list + host relay)",
+             (int)PROTOCOL_VERSION, 56);
+    CHECK_EQ("sizeof(RosterPacket)", sizeof(RosterPacket), 2 + 4 * MAX_PLAYERS);
+    CHECK_EQ("MAX_PLAYERS", MAX_PLAYERS, 4);
+    CHECK_EQ("PKT_ROSTER id", (int)PKT_ROSTER, 49);
 
     // Protocol 52: the shared money pool. The two players spend from ONE wallet,
     // so the join reports CHANGES and the host the authoritative TOTAL - swap
@@ -327,6 +331,8 @@ static void testSizes() {
         MoneyDeltaPacket d; std::memset(&d, 0, sizeof(d));
         d.type = (u8)PKT_MONEY_DELTA; d.seq = 8u; d.delta = -250;
         CHECK("pool total carries ack", total.ackSeq == 7u && total.money == 4000);
+        total.ackSeqBy[2] = 3u; // v56: the 3rd player's ack is separate from player 1's
+        CHECK("pool total carries a per-player ack", total.ackSeqBy[2] == 3u && total.ackSeq == 7u);
         CHECK("pool delta is signed", d.delta < 0 && d.seq == 8u);
     }
 
@@ -495,6 +501,7 @@ static void testRoundTrips() {
     roundTrip<ResearchPacket>("ResearchPacket", (u8)PKT_RESEARCH);
     roundTrip<DeedPacket>("DeedPacket", (u8)PKT_DEED);
     roundTrip<FixturePacket>("FixturePacket", (u8)PKT_FIXTURE);
+    roundTrip<RosterPacket>("RosterPacket", (u8)PKT_ROSTER);
     roundTrip<CellClaimPacket>("CellClaimPacket", (u8)PKT_CELL_CLAIM);
     roundTrip<InvXferAckPacket>("InvXferAckPacket", (u8)PKT_INV_XFER_ACK);
 
@@ -1124,6 +1131,185 @@ static void testOwnRanks() {
         fromEnv = parseRankList("", r);
         resolveOwnRanks(r, false, fromEnv);       // no env -> JOIN default {1}
         CHECK("empty env -> JOIN default {1}", !fromEnv && ranksAre(r, 1, -1));
+    }
+}
+
+// ---- 6b. 3-4 player support (protocol 56) ---------------------------------------
+// The host relays join-authored packets to the other joins. The table decides
+// which ones: world state a join authors is relayed; requests addressed to the
+// host, the handshake/clock probes, and host-authoritative types never are.
+// packetOwnerId is the anti-spoof check (relay only what the sender authored as
+// itself), so its offset per packet shape is pinned here too.
+
+static void testMultiplayer() {
+    std::printf("== 3-4 players: relay policy, author id, per-player squad tab ==\n");
+    // Relayed: everything a join authors as its own world state.
+    const u8 relayed[] = {
+        PKT_ENTITY_BATCH, PKT_EVENT, PKT_INV_SNAPSHOT, PKT_WORLD_ITEM, PKT_WORLD_ITEM_REMOVE,
+        PKT_WORLD_DROP, PKT_WORLD_PICKUP, PKT_MEDICAL, PKT_TREATMENT, PKT_STATS,
+        PKT_FACTION, PKT_DOOR, PKT_BUILD_PLACE, PKT_BUILD_STATE, PKT_BUILD_DOOR,
+        PKT_BUILD_REMOVE, PKT_INV_XFER, PKT_CAM_HINT, PKT_WORLD_ITEM_CLAIM,
+        PKT_CELL_CLAIM, PKT_INV_XFER_ACK, PKT_DEED, PKT_FIXTURE };
+    bool allRelayed = true;
+    for (unsigned i = 0; i < sizeof(relayed); ++i)
+        if (!relayToOtherJoins(relayed[i])) { allRelayed = false;
+            std::printf("    not relayed: type %u\n", (unsigned)relayed[i]); }
+    CHECK("join-authored world state is relayed", allRelayed);
+    // Never relayed.
+    const u8 kept[] = {
+        0, PKT_HELLO, PKT_WELCOME, PKT_LEAVE, PKT_ROSTER, PKT_TIME_PING, PKT_TIME_PONG,
+        PKT_SPEED_REQ, PKT_SPAWN_REQ, PKT_SAVE_REQ, PKT_SAVE_ACK, PKT_LOAD_REQ,
+        PKT_LOAD_NACK, PKT_COMBAT_HIT, PKT_MONEY_DELTA, PKT_SPEED_SET, PKT_STEALTH,
+        PKT_SPAWN_INFO, PKT_MONEY, PKT_TIME, PKT_PROD, PKT_NPC_CENSUS, PKT_RESEARCH,
+        PKT_SAVE_BEGIN, PKT_SAVE_FILE, PKT_SAVE_DONE, PKT_LOAD_GO };
+    bool noneRelayed = true;
+    for (unsigned i = 0; i < sizeof(kept); ++i)
+        if (relayToOtherJoins(kept[i])) { noneRelayed = false;
+            std::printf("    wrongly relayed: type %u\n", (unsigned)kept[i]); }
+    CHECK("host-addressed / host-authored / handshake types are not relayed", noneRelayed);
+    // Every packet type is classified (relayed + kept covers 1..PKT_ROSTER).
+    CHECK_EQ("every packet type classified", sizeof(relayed) + sizeof(kept) - 1, (unsigned)PKT_ROSTER);
+
+    // Author id: offset 1 for the common shape, offset 2 for EventPacket.
+    {
+        EventPacket ev; std::memset(&ev, 0, sizeof(ev));
+        ev.type = (u8)PKT_EVENT; ev.event = 7; ev.ownerId = 3;
+        u32 id = 99;
+        CHECK("EventPacket author id readable", packetOwnerId(&ev, sizeof(ev), &id));
+        CHECK_EQ("EventPacket author id (offset 2)", id, 3);
+        EntityBatchHeader eb; std::memset(&eb, 0, sizeof(eb));
+        eb.type = (u8)PKT_ENTITY_BATCH; eb.ownerId = 2;
+        CHECK("EntityBatchHeader author id readable", packetOwnerId(&eb, sizeof(eb), &id));
+        CHECK_EQ("EntityBatchHeader author id (offset 1)", id, 2);
+        InvXferAckPacket xa; std::memset(&xa, 0, sizeof(xa));
+        xa.type = (u8)PKT_INV_XFER_ACK; xa.ownerId = 1; xa.xferOwnerId = 2;
+        CHECK("InvXferAck author is the ACK sender, not the intent owner",
+              packetOwnerId(&xa, sizeof(xa), &id) && id == 1);
+        unsigned char tiny[3] = { (unsigned char)PKT_CAM_HINT, 1, 0 };
+        CHECK("truncated packet has no author id", !packetOwnerId(tiny, sizeof(tiny), &id));
+    }
+
+    // Squad tab per player: join N owns tab {N}; unknown/out-of-range ids fall
+    // back to the classic {1}; the host is always {0}; env overrides still win.
+    {
+        std::set<unsigned int> r;
+        resolveOwnRanks(r, false, false, 2); CHECK("3rd player (id 2) owns tab {2}", ranksAre(r, 2, -1));
+        resolveOwnRanks(r, false, false, 3); CHECK("4th player (id 3) owns tab {3}", ranksAre(r, 3, -1));
+        resolveOwnRanks(r, false, false, 1); CHECK("2nd player (id 1) owns tab {1}", ranksAre(r, 1, -1));
+        resolveOwnRanks(r, false, false, 0); CHECK("pre-WELCOME id 0 -> {1}", ranksAre(r, 1, -1));
+        resolveOwnRanks(r, false, false, 9); CHECK("out-of-range id -> {1}", ranksAre(r, 1, -1));
+        resolveOwnRanks(r, true,  false, 2); CHECK("host stays {0} whatever the id", ranksAre(r, 0, -1));
+        r.clear(); r.insert(5u);
+        resolveOwnRanks(r, false, true, 2);  CHECK("env override kept for id 2", ranksAre(r, 5, -1));
+    }
+
+    // Per-sender stale guard: two joins' seq spaces must not interfere.
+    {
+        PeerSeqGuard g;
+        CHECK("seq: first from A", g.accept(1, 100));
+        CHECK("seq: first from B (lower than A's) still taken", g.accept(2, 5));
+        CHECK("seq: A newer", g.accept(1, 101));
+        CHECK("seq: A stale dropped", !g.accept(1, 100));
+        CHECK("seq: B newer", g.accept(2, 6));
+        CHECK("seq: seq 0 always passes", g.accept(2, 0));
+        CHECK("seq: wrap-safe", g.accept(3, 0xFFFFFFF0u) && g.accept(3, 3u));
+        CHECK("seq: unknown sender not guarded", g.accept(99, 1) && g.accept(99, 1));
+    }
+    // Speed consensus: min over every join; combat if anyone fights.
+    {
+        SpeedVotes v;
+        CHECK("speed: no votes -> -1", v.minReq() < 0.0f && !v.anyCombat());
+        v.set(1, 3.0f, false);
+        CHECK("speed: one join = its request (2-player behaviour)", v.minReq() == 3.0f);
+        v.set(2, 1.0f, false); v.set(3, 2.0f, true);
+        CHECK("speed: min over all joins", v.minReq() == 1.0f);
+        CHECK("speed: combat if any join fights", v.anyCombat());
+        v.set(2, 5.0f, false);
+        CHECK("speed: B raising does not override C's lower vote", v.minReq() == 2.0f);
+        v.set(1, 0.0f, false);
+        CHECK("speed: anyone can pause", v.minReq() == 0.0f);
+        v.drop(1); v.drop(3);
+        CHECK("speed: dropped votes stop counting", v.minReq() == 5.0f && !v.anyCombat());
+        v.set(0, 2.0f, false);
+        CHECK("speed: pre-WELCOME id 0 maps to slot 1", v.req[1] == 2.0f);
+    }
+    // Clock brake: slowest FRESH join.
+    {
+        PeerClockReports c; double h = -1.0;
+        CHECK("clock: none fresh", !c.slowest(1000, 5000, &h));
+        c.set(1, 10.50, 1000);
+        CHECK("clock: one join", c.slowest(1000, 5000, &h) && h == 10.50);
+        c.set(2, 10.40, 2000); c.set(3, 10.60, 2000);
+        CHECK("clock: slowest of several", c.slowest(2000, 5000, &h) && h == 10.40);
+        CHECK("clock: stale report ignored", c.slowest(6500, 5000, &h) && h == 10.40);
+        CHECK("clock: all stale -> none", !c.slowest(9000, 5000, &h));
+    }
+    // Camera hints: one per player, freshest first, stale dropped.
+    {
+        PeerCams pc; float out[9];
+        pc.set(1, 1, 2, 3, 1000); pc.set(2, 4, 5, 6, 1500); pc.set(3, 7, 8, 9, 200);
+        unsigned int n = pc.fresh(2000, 3000, out, 3);
+        CHECK_EQ("cams: all fresh", n, 3);
+        CHECK("cams: most recent first", out[0] == 4.0f && out[3] == 1.0f && out[6] == 7.0f);
+        n = pc.fresh(4000, 3000, out, 3);
+        CHECK_EQ("cams: stale dropped", n, 2);
+        n = pc.fresh(2000, 3000, out, 1);
+        CHECK_EQ("cams: capped at maxOut", n, 1);
+    }
+    // A player who leaves and rejoins under the same id restarts its seq
+    // counter; drop() forgets the old high-water mark for that id only.
+    {
+        PeerSeqGuard g;
+        CHECK("seq drop: seq 50 from player 2", g.accept(2, 50));
+        CHECK("seq drop: seq 60 from player 3", g.accept(3, 60));
+        CHECK("seq drop: restarted counter refused before drop", !g.accept(2, 1));
+        g.drop(2);
+        CHECK("seq drop: restarted counter accepted after drop", g.accept(2, 1));
+        CHECK("seq drop: other players keep their guard", !g.accept(3, 59));
+    }
+    // Per-join NPC filter anchors (host, 3-4 players).
+    {
+        PlayerAnchors an;
+        CHECK("anchors: nothing heard yet = not fresh (send everything)", !an.fresh(1000, 3000));
+        an.notePos(1000, 100.0f, 100.0f);
+        an.notePos(1000, 120.0f, 110.0f);   // merged into the first anchor
+        an.notePos(1000, 5000.0f, 0.0f);    // a squad member far away
+        CHECK_EQ("anchors: nearby members merge", an.n[an.cur], 2);
+        CHECK("anchors: fresh after a batch", an.fresh(1500, 3000));
+        CHECK("anchors: NPC near the squad passes", an.isNear(1500, 900.0f, 100.0f, 1200.0f, 3000));
+        CHECK("anchors: NPC near the far member passes", an.isNear(1500, 5900.0f, 0.0f, 1200.0f, 3000));
+        CHECK("anchors: NPC far from everyone is filtered", !an.isNear(1500, 2600.0f, 3000.0f, 1200.0f, 3000));
+        an.noteCam(1500, 2600.0f, 3000.0f);
+        CHECK("anchors: NPC near the camera passes", an.isNear(1600, 2650.0f, 3000.0f, 1200.0f, 3000));
+        CHECK("anchors: stale camera ignored", !an.isNear(5000, 2650.0f, 3000.0f, 1200.0f, 3000));
+        an.notePos(2100, 0.0f, 0.0f);       // new generation; the previous one stays
+        CHECK("anchors: previous generation still counts", an.isNear(2100, 5900.0f, 0.0f, 1200.0f, 3000));
+        an.notePos(3200, 0.0f, 0.0f);       // two generations on, the far member is gone
+        CHECK("anchors: old positions age out", !an.isNear(3200, 5900.0f, 0.0f, 1200.0f, 3000));
+        CHECK("anchors: silent join goes stale (send everything)", !an.fresh(7000, 3000));
+        for (int i = 0; i < 100; ++i) an.notePos(4000, 1000.0f * (float)i, 0.0f);
+        CHECK("anchors: capped", an.n[an.cur] <= (unsigned)PlayerAnchors::CAP);
+    }
+    // Multi-sender row guard (symmetric channels): another sender's lower seq
+    // is still taken; within one sender stale rows drop. Single-sender
+    // (2-player) behaviour is plain gateSeqAccept.
+    {
+        unsigned int seen = 0, from = 0;
+        CHECK("row: first row", sync::gateSeqAcceptFrom(seen, from, 0, 500)); seen = 500;
+        CHECK("row: same sender stale dropped", !sync::gateSeqAcceptFrom(seen, from, 0, 400));
+        CHECK("row: other sender's lower seq taken", sync::gateSeqAcceptFrom(seen, from, 2, 20)); seen = 20;
+        CHECK("row: that sender's stale dropped", !sync::gateSeqAcceptFrom(seen, from, 2, 19));
+        unsigned int s1 = 0, f1 = 0; bool same = true;
+        for (unsigned int q = 1; q < 50 && same; ++q) {
+            unsigned int inc = (q * 7) % 23; // shuffled seqs from ONE sender
+            bool a = sync::gateSeqAccept(s1, inc);
+            unsigned int s2 = s1, f2 = f1;
+            bool b = sync::gateSeqAcceptFrom(s2, f2, 1, inc);
+            same = (a == b);
+            if (a) s1 = inc;
+            f1 = f2;
+        }
+        CHECK("row: single sender == classic guard", same);
     }
 }
 
@@ -1782,6 +1968,7 @@ int main() {
     testContentHash();
     testInterp();
     testOwnRanks();
+    testMultiplayer();
     testSteamIdParse();
     testWorkPoseMatch();
     testTaskClear();

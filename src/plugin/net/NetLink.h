@@ -22,6 +22,7 @@
 
 #include "../../netproto/Wire.h"
 #include "../core/Inbound.h"
+#include "../core/PerPlayer.h"
 
 namespace coop {
 
@@ -39,7 +40,12 @@ public:
     // MAIN thread: publish this peer's owned entities (copied under lock). The
     // net thread re-broadcasts the latest snapshot each tick. Pass count 0 to
     // publish nothing.
-    void setOwnedEntities(u32 ownerId, const EntityState* arr, unsigned int count);
+    // alwaysCount (protocol 56): the first alwaysCount entries are our own squad
+    // and go to every player; the rest are world NPCs, which a 3-4 player host
+    // sends to each join only near that join's characters or camera. Default:
+    // everything is "always" (the classic 2-player behaviour).
+    void setOwnedEntities(u32 ownerId, const EntityState* arr, unsigned int count,
+                          unsigned int alwaysCount = 0xFFFFFFFFu);
 
     // MAIN thread: queue a reliable one-shot event (KO/death/revive). The net thread
     // drains and sends it on the RELIABLE channel next tick (host broadcasts to all
@@ -187,7 +193,10 @@ public:
     // (load this save now, fingerprint attached); REQ join -> host (a
     // suppressed local load forwarded for arbitration); NACK join -> host
     // (copy missing/diverged - answer with a SaveXfer). All CH_RELIABLE.
-    void queueLoadGo(const LoadGoPacket& pkt);
+    // targetMask (protocol 56, host only): bit N set = send to player id N
+    // only; 0 = every join. The connect-push GO targets just the player(s) who
+    // joined, so the players already in the world are not forced to reload.
+    void queueLoadGo(const LoadGoPacket& pkt, u32 targetMask = 0);
     void queueLoadReq(const LoadReqPacket& pkt);
     void queueLoadNack(const LoadNackPacket& pkt);
 
@@ -203,6 +212,12 @@ public:
     // hooks installed on the net thread; MTU clamped to Steam's 1200-byte
     // unreliable ceiling). Must be called before startHost/startClient. 0 = UDP.
     void setSteamTransport(unsigned long long peerSteamId);
+
+    // Session size (protocol 56): total players including the host, clamped to
+    // [2, MAX_PLAYERS]. The host admits joins as ids 1..n-1 (lowest free id
+    // first, so a reconnecting player gets their old slot back) and refuses a
+    // HELLO once full. Must be called before startHost. Default 2.
+    void setMaxPlayers(unsigned int n);
 
     // MAIN thread: advance this peer's session epoch (protocol 44). Called on
     // every session-reset edge (coordinated world reload, connect/disconnect
@@ -220,6 +235,21 @@ public:
     // atomic on x86/x64 and the volatile bars the compiler from caching a stale
     // value (Phase 4: myId_ cross-thread safety).
     u32  localId()   const { return (u32)myId_; }
+    // Session size (protocol 56): the host's maxPlayers. On the host it is the
+    // configured value; on a join it arrives with the WELCOME (2 until then).
+    unsigned int sessionSize() const { return isHost_ ? maxPlayers_ : (unsigned int)sessionSize_; }
+    // Protocol 56 diagnostics: bytes this peer has sent / received since start
+    // (ENet's totals, UDP payload incl. ENet headers) and, on the host, how many
+    // join packets it relayed. Updated by the net thread every tick; also
+    // logged once a minute as "[net] traffic". Any thread may read.
+    void trafficTotals(unsigned long* sentBytes, unsigned long* recvBytes,
+                       unsigned long* relayedPkts) const {
+        if (sentBytes)   *sentBytes   = (unsigned long)statSent_;
+        if (recvBytes)   *recvBytes   = (unsigned long)statRecv_;
+        if (relayedPkts) *relayedPkts = (unsigned long)statRelayed_;
+    }
+    // HOST, 3-4 players: NPC rows the per-join filter has left out so far.
+    unsigned long npcRowsFiltered() const { return (unsigned long)statSkipped_; }
 
 private:
     static DWORD WINAPI threadEntry(LPVOID self);
@@ -238,6 +268,20 @@ private:
     // never locked out.
     bool acceptEpoch(u32 ownerId, u32 epoch);
 
+    // Net-thread-only player list (protocol 56). HOST: joins_[id] is the admitted
+    // ENetPeer for player id (index 0 unused, the host is id 0). lowestFreeId()
+    // returns 0 when the session is full. sendRoster() tells every join who is
+    // present. relayFromJoin() forwards a join-authored packet to the other
+    // joins (see relayToOtherJoins in Wire.h). JOIN: applyRoster() turns the
+    // host's list into connect/leave edges for the other joins.
+    u32  lowestFreeId() const;
+    void evictSilentFor(ENetPeer* newcomer);
+    bool slotFor(ENetPeer* newcomer);
+    unsigned int admittedJoins() const;
+    void sendRoster();
+    void relayFromJoin(const ENetEvent& ev, u8 type);
+    void applyRoster(const RosterPacket& r);
+
     bool        isHost_;
     std::string ip_;
     int         port_;
@@ -251,6 +295,7 @@ private:
     u32                      outOwner_;
     u32                      outStampMs_; // capture-time stamp for the batch header (v35)
     bool                     haveOut_;
+    unsigned int             outAlways_;  // see setOwnedEntities (guarded by outCs_)
     // Reliable events queued by the main thread, drained + sent by the net thread.
     // Guarded by outCs_ (same publish lock as out_).
     std::vector<EventPacket> outEvents_;
@@ -330,7 +375,8 @@ private:
     std::vector<OutSaveDone>     outSaveDone_;
     std::vector<SaveAckPacket>   outSaveAck_;
     // Reliable coordinated-load packets (protocol 32). Guarded by outCs_.
-    std::vector<LoadGoPacket>    outLoadGo_;
+    struct OutLoadGo { LoadGoPacket pkt; u32 targetMask; };
+    std::vector<OutLoadGo>       outLoadGo_;
     std::vector<LoadReqPacket>   outLoadReq_;
     std::vector<LoadNackPacket>  outLoadNack_;
 
@@ -340,6 +386,7 @@ private:
     // Written by the NET thread on WELCOME (InterlockedExchange) and read on the
     // MAIN thread via localId(); volatile LONG so the read is atomic + uncached.
     volatile LONG myId_;
+    volatile LONG sessionSize_; // JOIN: host's maxPlayers from the WELCOME (protocol 56)
 
     // Session epoch (protocol 44). sendEpoch_ is bumped by the MAIN thread
     // (InterlockedIncrement in bumpSessionEpoch) and read by the NET thread when
@@ -352,6 +399,19 @@ private:
     // Steam P2P transport (set before launch; read-only on the net thread
     // thereafter). 0 = stock UDP transport.
     unsigned long long steamPeer_;
+
+    // Player list (protocol 56). maxPlayers_ is set before launch (read-only on
+    // the net thread). joins_ / rosterKnown_ / relayed_ are net-thread only.
+    unsigned int  maxPlayers_;
+    ENetPeer*     joins_[MAX_PLAYERS];
+    u32           rosterKnown_; // JOIN: bitmask of OTHER joins' ids we raised connects for
+    unsigned long relayed_;     // HOST: packets forwarded join -> other joins (diagnostics)
+    bool          fullNoted_;   // JOIN: already logged "session full" this run
+    volatile LONG statSent_, statRecv_, statRelayed_, statSkipped_; // trafficTotals (net thread writes)
+    // HOST, 3-4 players: where each join's players are (net thread only), for
+    // the per-join NPC filter, and how many NPC rows that filter saved.
+    PlayerAnchors anchors_[MAX_PLAYERS];
+    unsigned long npcRowsSkipped_;
 
     // WAN sim config (set before launch; read-only on the net thread thereafter).
     unsigned int  simDelayMs_;

@@ -218,6 +218,10 @@ void Replicator::publishOwned(GameWorld* gw, NetLink& net, u32 ownerId) {
             b[sizeof(b) - 1] = '\0'; coop::logLine(b);
         }
     }
+    // Protocol 56: buf[0..nSquadPub) is our own squad (sent to every player);
+    // everything appended below is world NPCs, which a 3-4 player host may
+    // filter per join (NetLink::setOwnedEntities).
+    const unsigned int nSquadPub = n;
     // Host also streams nearby world NPCs (host-authoritative world). The join leaves
     // streamNpcs_ off, so on the join this publishes ONLY its owned squad subset.
     // Under presence authority BOTH sides stream, so each must keep to the cells
@@ -447,7 +451,7 @@ void Replicator::publishOwned(GameWorld* gw, NetLink& net, u32 ownerId) {
             }
         }
     }
-    net.setOwnedEntities(ownerId, buf, n);
+    net.setOwnedEntities(ownerId, buf, n, nSquadPub);
 
     // Refresh the (sticky) attacker map from this tick's combat intents: a captured
     // entity with a combat-stance task carries its target in the subject fields, so it
@@ -1237,6 +1241,10 @@ void Replicator::syncCamHint(GameWorld* gw, Inbound& in, NetLink& net, u32 owner
     // anchor set rather than pinning interest forever.
     std::deque<InboundCamHint> got;
     in.drainCamHints(got);
+    // Protocol 56: one slot per player, so with several joins NPC interest
+    // follows every player's camera rather than whoever hinted last.
+    for (std::deque<InboundCamHint>::iterator it = got.begin(); it != got.end(); ++it)
+        peerCams_.set(it->ownerId, it->pkt.x, it->pkt.y, it->pkt.z, now);
     if (!got.empty()) {
         const CamHintPacket& p = got.back().pkt;
         peerCam_[0] = p.x; peerCam_[1] = p.y; peerCam_[2] = p.z;
@@ -1252,6 +1260,9 @@ void Replicator::syncCamHint(GameWorld* gw, Inbound& in, NetLink& net, u32 owner
     }
     bool fresh = (peerCamMs_ != 0) && (now - peerCamMs_) <= 3000;
     engine::setPeerCamHint(fresh, peerCam_[0], peerCam_[1], peerCam_[2]);
+    float cams[3 * 3];
+    unsigned int nCams = peerCams_.fresh(now, 3000, cams, 3);
+    engine::setPeerCamHints(nCams, cams);
 }
 
 

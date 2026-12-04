@@ -27,6 +27,7 @@
 #include "../core/Inbound.h"
 #include "../net/NetLink.h"
 #include "SyncContext.h" // Phase 6: per-tick channel call environment
+#include "../core/PerPlayer.h" // protocol 56: per-player votes / clocks / cams / seq guards
 #include "SyncTuning.h"  // Phase 6d: owned per-channel send-cadence tunables
 
 class GameWorld;
@@ -670,6 +671,15 @@ public:
     // session re-censuses and re-mints from scratch.
     void clearPeerReplicationState(GameWorld* gw);
 
+    // Protocol 56 (3-4 players): one player left while others stay. Clears only
+    // what that player authored - minted proxies and world-item proxies minted
+    // from their replies, their drive targets, their per-sender seq guards and
+    // votes - and keeps every other player's proxies standing, so a leave no
+    // longer re-mints the whole world (the "everyone hitches when one player
+    // leaves" stall). Never called with two players: there the full
+    // clearPeerReplicationState still runs, unchanged.
+    void clearOwnerReplicationState(GameWorld* gw, u32 ownerId);
+
     // AFTER engine: sample + apply the interpolated pose for every tracked entity.
     void applyTargets(GameWorld* gw);
 
@@ -942,6 +952,10 @@ private:
         // accrued under sparse mid coverage - classed to the mid ledger
         // (like young-ring coverage snaps), not steady-state near tracking.
         unsigned long midSeenMs;
+        // Protocol 56: the player whose stream last wrote this entry (0xFFFFFFFF
+        // until the first sample). Lets a 3-4 player leave clear only the
+        // departed player's entries instead of every peer's.
+        u32 author;
         Driven() : fresh(false), haveActual(false), lx(0), ly(0), lz(0), parked(false),
                    haveDest(false), dx(0), dy(0), dz(0), walkHalted(false), walkStallF(0),
                    suppressed(false), lastSeenMs(0),
@@ -963,7 +977,7 @@ private:
                    restEnterMs(0), walkBranchPrev(false),
                    zeroF(0), activeF(0), advMs(0),
                    oracleActivePrev(false), oracleOnsetMs(0),
-                   prevInterpMode(-1), midSeenMs(0) {
+                   prevInterpMode(-1), midSeenMs(0), author(0xFFFFFFFFu) {
             chainOwner[0] = chainOwner[1] = chainOwner[2] = chainOwner[3] = chainOwner[4] = 0;
         }
     };
@@ -1094,6 +1108,7 @@ private:
     // dropped from the anchor set rather than pinning interest forever).
     unsigned long             camHintSendMs_; // join: last hint send
     float                     peerCam_[3];    // host: latest peer camera center
+    PeerCams                  peerCams_;      // protocol 56: latest camera per player
     unsigned long             peerCamMs_;     // host: its arrival time (0 = none)
     std::set<Key>             censusHands_;   // join: latest existence set
     // Whose claim censusHands_ is. Under presence authority a census only
@@ -1774,6 +1789,9 @@ private:
         PeerClock() : offsetMs(0), have(false), lastCreepMs(0) {}
     };
     std::map<u32, PeerClock> peerClock_;
+    // Protocol 56: which player's SPAWN_INFO reply minted/adopted each proxy
+    // (proxyByKey_ key -> owner id), for clearOwnerReplicationState.
+    std::map<Key, u32> proxyAuthor_;
 
     // Anim-truth accumulators (the float-bug oracle): of the frames where the
     // body's actual position translated, how many reported a real walk state
@@ -1942,6 +1960,9 @@ private:
     int  poolTotal_;
     u32  poolSeq_;
     u32  poolAcked_;
+    // Host (protocol 56): highest delta seq folded per join, by player id.
+    // poolAckedBy_[1] mirrors poolAcked_ for the 2-player wire field.
+    u32  poolAckedBy_[MAX_PLAYERS];
     std::deque<PoolDelta> poolPending_;
     bool moneySync_;
     // Protocol 24 faction-relation sync state, per faction sid.
@@ -1953,8 +1974,8 @@ private:
     // seqSeen    = newest per-sender seq applied (stale-row guard).
     struct FacRow {
         float known; float lastSendVal; unsigned long lastSendMs;
-        u32 seqSeen; bool seeded;
-        FacRow() : known(0), lastSendVal(0), lastSendMs(0), seqSeen(0), seeded(false) {}
+        u32 seqSeen; bool seeded; u32 seqFrom;
+        FacRow() : known(0), lastSendVal(0), lastSendMs(0), seqSeen(0), seeded(false), seqFrom(0) {}
     };
     std::map<std::string, FacRow> facRows_;
     u32           facSeqOut_;
@@ -1966,9 +1987,9 @@ private:
     // seqSeen = stale-row guard).
     struct DoorRow {
         int knownOpen; int knownLocked; unsigned long lastSendMs;
-        u32 seqSeen; bool seeded;
+        u32 seqSeen; bool seeded; u32 seqFrom;
         DoorRow() : knownOpen(-1), knownLocked(-1), lastSendMs(0),
-                    seqSeen(0), seeded(false) {}
+                    seqSeen(0), seeded(false), seqFrom(0) {}
     };
     std::map<Key, DoorRow> doorRows_;
     u32           doorSeqOut_;
@@ -2031,9 +2052,9 @@ private:
     // index) - the protocol-26 DoorRow shape on the translated identity.
     struct BdoorRow {
         int knownOpen; int knownLocked; unsigned long lastSendMs;
-        u32 seqSeen; bool seeded;
+        u32 seqSeen; bool seeded; u32 seqFrom;
         BdoorRow() : knownOpen(-1), knownLocked(-1), lastSendMs(0),
-                     seqSeen(0), seeded(false) {}
+                     seqSeen(0), seeded(false), seqFrom(0) {}
     };
     std::map<std::pair<Key, int>, BdoorRow> bdoorRows_;
     u32           bdoorSeqOut_;
@@ -2065,17 +2086,24 @@ private:
     // first-sight send + safety resend. JOIN: seqSeen = stale-row guard,
     // applied = the local startResearch landed (isKnown flipped) so resends
     // stop re-applying.
+    // JOIN (protocol 56): baseline = known at the join's first sample (the
+    // host's tree, from the shared save) and never reported back; a sid the
+    // join unlocks ITSELF afterwards (its own squad ran the bench) is sent to
+    // the host until the host's row for it comes back (applied).
     struct ResearchRow {
         unsigned long lastSendMs;
         u32  seqSeen;
         bool sent;
         bool applied;
-        ResearchRow() : lastSendMs(0), seqSeen(0), sent(false), applied(false) {}
+        bool baseline;
+        ResearchRow() : lastSendMs(0), seqSeen(0), sent(false), applied(false),
+                        baseline(false) {}
     };
     std::map<std::string, ResearchRow> researchRows_;
     u32           researchSeqOut_;
     unsigned long researchSampleMs_;
     bool          researchSync_;
+    bool          researchSeeded_; // join: first known-set sample taken (baseline)
     // Protocol 54 property-deed rows, keyed by the building's save-stable hand
     // (both clients loaded the same save, so the key resolves on both - the
     // door/furniture precedent, not the protocol-27 runtime-mint one).
@@ -2093,8 +2121,9 @@ private:
         bool sent;
         bool applied;
         int  knownOwned;
+        u32  seqFrom;
         DeedRow() : lastSendMs(0), seqSeen(0), sent(false), applied(false),
-                    knownOwned(-1) {}
+                    knownOwned(-1), seqFrom(0) {}
     };
     std::map<Key, DeedRow> deedRows_;
     u32           deedSeqOut_;
@@ -2120,8 +2149,8 @@ private:
         FixOut() : lastSendMs(0), sent(false) {}
     };
     struct FixtureRow {
-        unsigned int hand[5]; bool resolved; u32 seqSeen; unsigned long lastMissMs;
-        FixtureRow() : resolved(false), seqSeen(0), lastMissMs(0) {
+        unsigned int hand[5]; bool resolved; u32 seqSeen; unsigned long lastMissMs; u32 seqFrom;
+        FixtureRow() : resolved(false), seqSeen(0), lastMissMs(0), seqFrom(0) {
             hand[0] = hand[1] = hand[2] = hand[3] = hand[4] = 0;
         }
     };
@@ -2516,13 +2545,15 @@ private:
     // can pause, both must raise"). -1 = not yet known.
     float         speedLastApplied_;   // what WE last wrote (own-write vs user-click detector)
     float         speedMyReq_;         // this client's current request
-    float         speedPeerReq_;       // host only: the join's latest request (-1 = none yet)
+    float         speedPeerReq_;       // host only: min of the joins' latest requests (-1 = none yet)
     bool          speedCombatCap_;     // false = do NOT pin to 1x while fighting
     bool          speedMyCombat_;      // own-squad in-combat flag (~1 Hz sample)
-    bool          speedPeerCombat_;    // host only: the join's reported combat bit
+    bool          speedPeerCombat_;    // host only: any join's reported combat bit
+    SpeedVotes    speedVotes_;         // host only (protocol 56): each join's request + combat bit
     float         speedLastSet_;       // host: last broadcast effective; join: last received
     u32           speedSeqOut_;        // per-sender monotonic seq for REQ/SET we send
-    u32           speedSeqSeen_;       // newest seq accepted from the peer (stale guard)
+    u32           speedSeqSeen_;       // unused since protocol 56 (see speedSeq_)
+    PeerSeqGuard  speedSeq_;           // newest seq accepted per sender (stale guard)
     unsigned long speedLastSendMs_;    // last REQ (join) / SET (host) send, safety resend
     unsigned long speedCombatSampleMs_;// last own-combat sample time
     unsigned long speedCombatHoldMs_;  // last time own-squad combat read TRUE (cap hysteresis)
@@ -2535,7 +2566,9 @@ private:
     float         timeSlew_;          // local slew: join >= 1 (catch up),
                                       //   host <= 1 (be caught)
     u32           timeSeqOut_;        // monotonic seq for the PKT_TIME we send
-    u32           timeSeqSeen_;       // newest peer sample seq applied
+    u32           timeSeqSeen_;       // unused since protocol 56 (see timeSeq_)
+    PeerSeqGuard  timeSeq_;           // newest sample seq applied per sender
+    PeerClockReports timeJoins_;      // host (protocol 56): each join's latest clock
     unsigned long timeLastSendMs_;    // last clock broadcast/report
     unsigned long timeLastLogMs_;     // offset/brake log throttle
     // The engine speed the slewed value was derived from; lets the enforcement

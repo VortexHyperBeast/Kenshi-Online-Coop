@@ -86,7 +86,7 @@ Replicator::Replicator()
       bdoorSeqOut_(1), bdoorSampleMs_(0), bdoorSync_(true),
       hungerSync_(true),
       prodSeqOut_(1), prodSampleMs_(0), prodSync_(true),
-      researchSeqOut_(1), researchSampleMs_(0), researchSync_(true),
+      researchSeqOut_(1), researchSampleMs_(0), researchSync_(true), researchSeeded_(false),
       deedSeqOut_(1), deedSampleMs_(0), deedAuditMs_(0), deedSync_(true),
       fixtureSeqOut_(1), fixtureSampleMs_(0), fixtureSync_(true),
       storeSync_(false), contCensusMs_(0),
@@ -96,6 +96,7 @@ Replicator::Replicator()
       platoonT0_(0),
       lifeSweepMs_(0) {
     peerCam_[0] = peerCam_[1] = peerCam_[2] = 0.0f;
+    for (u32 i = 0; i < MAX_PLAYERS; ++i) poolAckedBy_[i] = 0;
 }
 
 // ---- Phase 3: unified entity lifecycle ---------------------------------------
@@ -182,12 +183,17 @@ void Replicator::lifeSweep(GameWorld* gw, unsigned long now) {
 void Replicator::resetSession() {
     // Pointer caches (dangling after the swap) + everything keyed off them.
     targets_.clear();          // interp buffers + per-body drive state
+    // Per-sender clock mapping (v35). Protocol 56 reuses a departed player's id
+    // for the next joiner, whose send clock has a different base, so a stale
+    // offset would misplace every snapshot; it is re-learned from the next batch.
+    peerClock_.clear();
     drivenChars_.clear();
     drivenSeen_.clear();       // recently-driven grace (pointers dangle after swap)
     canonicalOf_.clear();      // capture-translation reverse map (same pointers)
     rekeyLogged_.clear();      // and the change-detector for its [rekey] line
     jailObs_.clear();          // jail-observe spike per-captive last sample
     proxyByKey_.clear();
+    proxyAuthor_.clear();
     suppressed_.clear();
     midBand_.clear();          // host mid-band round-robin (rebuilt by next census)
     midCursor_ = 0; midSliceMs_ = 0;
@@ -218,6 +224,7 @@ void Replicator::resetSession() {
     // Protocol 43: the camera hint describes the OLD world's coordinates.
     camHintSendMs_ = 0;
     peerCamMs_ = 0;
+    peerCams_.reset();
     // Attention latches are per-hand state about the OLD world's geometry.
     attnObs_.clear();
     attnObsPeer_.clear();
@@ -247,6 +254,7 @@ void Replicator::resetSession() {
     doorRows_.clear();
     prodRows_.clear();
     researchRows_.clear(); // protocol 38: re-baselined from the new world's store
+    researchSeeded_ = false;
     deedRows_.clear();     // protocol 54: re-baselined from the new world's owned set
     facRows_.clear();
     invPub_.clear();
@@ -281,6 +289,7 @@ void Replicator::resetSession() {
     // measured in.
     poolSeen_ = -1; poolSent_ = -1; poolSentMs_ = 0; poolTotal_ = -1;
     poolSeq_ = 0; poolAcked_ = 0;
+    for (u32 i = 0; i < MAX_PLAYERS; ++i) poolAckedBy_[i] = 0;
     poolPending_.clear();
     stealthPub_.clear();
     pinOwned_.clear();
@@ -309,6 +318,8 @@ void Replicator::resetSession() {
     speedPeerReq_     = -1.0f;
     speedMyCombat_    = false;
     speedPeerCombat_  = false;
+    speedVotes_.reset();
+    speedSeq_.reset();
     speedLastSet_     = -1.0f;
     speedSeqSeen_     = 0;
     speedLastSendMs_  = 0;
@@ -316,6 +327,8 @@ void Replicator::resetSession() {
     speedCombatHoldMs_ = 0;
     timeSlew_         = 1.0f;
     timeSeqSeen_      = 0;
+    timeSeq_.reset();
+    timeJoins_.reset();
     timeLastSendMs_   = 0;
     timeSlewApplied_  = -1.0f;
     // Sample-cadence clocks restart.
@@ -384,6 +397,85 @@ void Replicator::clearPeerReplicationState(GameWorld* gw) {
     resetSession();
 }
 
+void Replicator::clearOwnerReplicationState(GameWorld* gw, u32 ownerId) {
+    // Same despawn rules as clearPeerReplicationState (minted bodies destroyed,
+    // adopted bodies released back to local life), scoped to one author. A
+    // proxy's author is the player whose SPAWN_INFO minted it; a re-keyed body
+    // has none recorded and falls back to whoever streamed its hand last.
+    unsigned int cleared = 0, released = 0, dropped = 0;
+    for (std::map<Key, Character*>::iterator it = proxyByKey_.begin();
+         it != proxyByKey_.end(); ) {
+        u32 author = 0xFFFFFFFFu;
+        std::map<Key, u32>::iterator pa = proxyAuthor_.find(it->first);
+        if (pa != proxyAuthor_.end()) author = pa->second;
+        else {
+            std::map<Key, Driven>::const_iterator ti = targets_.find(it->first);
+            if (ti != targets_.end()) author = ti->second.author;
+        }
+        if (author != ownerId) { ++it; continue; }
+        if (gw && it->second) {
+            if (destroyIfMinted(gw, it->second)) ++cleared; else ++released;
+        }
+        if (pa != proxyAuthor_.end()) proxyAuthor_.erase(pa);
+        proxyByKey_.erase(it++);
+    }
+    // Drive targets streamed by that player: their squad and anything they
+    // were authoring. The bodies stay where they are (they are natives of the
+    // shared save), exactly as after a 2-player leave; they just stop being
+    // driven. Every other player's entries keep their interp rings, so their
+    // characters do not stutter or snap while this runs.
+    for (std::map<Key, Driven>::iterator it = targets_.begin(); it != targets_.end(); ) {
+        if (it->second.author == ownerId) { targets_.erase(it++); ++dropped; }
+        else ++it;
+    }
+    unsigned int wcleared = 0, wstale = 0;
+    for (std::map<std::pair<u32, u32>, WorldProxy>::iterator wi = worldProxies_.begin();
+         wi != worldProxies_.end(); ) {
+        if (wi->first.first != ownerId) { ++wi; continue; }
+        RootObject* live = gw ? liveWorldProxy(wi->second) : 0;
+        if (!live) ++wstale;
+        else if (engine::removeWorldItemProxy(gw, live)) ++wcleared;
+        worldProxies_.erase(wi++);
+    }
+    // Per-sender guards and votes: a player who rejoins under the same id runs
+    // fresh counters, which the old high-water marks would reject as stale.
+    peerClock_.erase(ownerId);
+    speedSeq_.drop(ownerId);
+    timeSeq_.drop(ownerId);
+    if (ownerId >= 1 && ownerId < MAX_PLAYERS) {
+        peerCams_.drop(ownerId);
+        if (isHostRole()) { // host-only arbitration state
+            speedVotes_.drop(ownerId);          // a paused leaver no longer holds the game
+            speedPeerReq_    = speedVotes_.minReq();
+            speedPeerCombat_ = speedVotes_.anyCombat();
+            timeJoins_.drop(ownerId);           // nor brakes the clock
+            poolAckedBy_[ownerId] = 0;
+            poolAcked_ = poolAckedBy_[1];
+        }
+    }
+    // Shared rows (factions, doors, deeds, fixtures, building doors) are world
+    // state and stay applied; only their stale guard forgets the departed
+    // sender, so its first row after a rejoin is not refused.
+    for (std::map<std::string, FacRow>::iterator r = facRows_.begin(); r != facRows_.end(); ++r)
+        if (r->second.seqFrom == ownerId) { r->second.seqSeen = 0; r->second.seqFrom = 0; }
+    for (std::map<Key, DoorRow>::iterator r = doorRows_.begin(); r != doorRows_.end(); ++r)
+        if (r->second.seqFrom == ownerId) { r->second.seqSeen = 0; r->second.seqFrom = 0; }
+    for (std::map<std::pair<Key, int>, BdoorRow>::iterator r = bdoorRows_.begin(); r != bdoorRows_.end(); ++r)
+        if (r->second.seqFrom == ownerId) { r->second.seqSeen = 0; r->second.seqFrom = 0; }
+    for (std::map<Key, DeedRow>::iterator r = deedRows_.begin(); r != deedRows_.end(); ++r)
+        if (r->second.seqFrom == ownerId) { r->second.seqSeen = 0; r->second.seqFrom = 0; }
+    for (std::map<Key, FixtureRow>::iterator r = fixtureMap_.begin(); r != fixtureMap_.end(); ++r)
+        if (r->second.seqFrom == ownerId) { r->second.seqSeen = 0; r->second.seqFrom = 0; }
+    char b[192];
+    _snprintf(b, sizeof(b) - 1,
+              "[leave] owner=%u cleared proxies=%u released=%u targets=%u "
+              "worldProxies=%u stale=%u (others kept: proxies=%u targets=%u)",
+              (unsigned)ownerId, cleared, released, dropped, wcleared, wstale,
+              (unsigned)proxyByKey_.size(), (unsigned)targets_.size());
+    b[sizeof(b) - 1] = '\0';
+    coop::logLine(b);
+}
+
 void Replicator::ingest(Inbound& in) {
     std::deque<InboundEntity> got;
     in.drainEntities(got);
@@ -416,6 +508,7 @@ void Replicator::ingest(Inbound& in) {
         Driven& d = targets_[keyOf(it->e)];
         d.interp.push(it->e, t, now);
         d.lastSeenMs = now;
+        d.author = it->ownerId;
     }
 }
 
@@ -519,7 +612,23 @@ void Replicator::decideTabs(const EntityState* raw, unsigned int nSquad,
         }
     }
     // Freeze the shared-rank prefix at the end of the seeding pass.
-    if (seeding && !ctnrs.empty()) tabsSeeded_ = (unsigned int)tabRank_.size();
+    if (seeding && !ctnrs.empty()) {
+        tabsSeeded_ = (unsigned int)tabRank_.size();
+        // Protocol 56: player N plays squad tab N. A save with fewer tabs than
+        // players leaves the later players with nothing to control - say so
+        // plainly, once, instead of letting it look like a sync failure.
+        for (std::set<unsigned int>::const_iterator r = ownRanks_.begin();
+             r != ownRanks_.end(); ++r) {
+            if (*r < tabsSeeded_) continue;
+            char b[224];
+            _snprintf(b, sizeof(b) - 1,
+                      "[squad] WARN this save has %u squad tab(s) but this player "
+                      "plays tab %u: it controls nobody. The host must make one "
+                      "squad per player (Squad menu) and save before they join.",
+                      tabsSeeded_, *r);
+            b[sizeof(b) - 1] = '\0'; coop::logLine(b);
+        }
+    }
 }
 
 bool Replicator::ownsTab(const std::pair<u32, u32>& key, unsigned int rank) const {

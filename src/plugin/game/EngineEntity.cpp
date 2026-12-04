@@ -693,6 +693,23 @@ static bool  s_localCamValid  = false;
 static float s_localCam[3]    = { 0.0f, 0.0f, 0.0f };
 static bool  s_peerCamValid   = false;
 static float s_peerCam[3]     = { 0.0f, 0.0f, 0.0f };
+// Protocol 56: every other player's fresh camera (most recent first) and the
+// number of tab-leader spheres (one per player; 2 = the classic session).
+static unsigned int s_peerCamN  = 0;
+static float        s_peerCams[3][3];
+static unsigned int s_tabCap    = 2;
+
+void setPeerCamHints(unsigned int count, const float* xyz) {
+    if (count > 3) count = 3;
+    s_peerCamN = xyz ? count : 0;
+    for (unsigned int i = 0; i < s_peerCamN; ++i) {
+        s_peerCams[i][0] = xyz[i * 3 + 0];
+        s_peerCams[i][1] = xyz[i * 3 + 1];
+        s_peerCams[i][2] = xyz[i * 3 + 2];
+    }
+}
+
+void setInterestTabCap(unsigned int n) { s_tabCap = (n < 2) ? 2 : (n > 4 ? 4 : n); }
 
 void setCamInterest(bool on) { s_camInterest = on; }
 
@@ -729,10 +746,10 @@ bool peerCamAnchor(float out[3]) {
 unsigned int interestCenters(GameWorld* gw, Ogre::Vector3 outC[4]) {
     PlayerInterface* pl = gw->player;
     if (!pl || pl->playerCharacters.size() == 0) return 0;
-    unsigned int pairs[2][2];
+    unsigned int pairs[4][2];
     unsigned int nc = 0;
     unsigned int total = pl->playerCharacters.size();
-    for (unsigned int i = 0; i < total && nc < 2; ++i) {
+    for (unsigned int i = 0; i < total && nc < s_tabCap && nc < 4; ++i) {
         Character* m = pl->playerCharacters[i];
         if (!m) continue;
         unsigned int h[5];
@@ -749,10 +766,17 @@ unsigned int interestCenters(GameWorld* gw, Ogre::Vector3 outC[4]) {
     // Fold in the camera anchors (local first, then the peer hint), deduped
     // against everything already in the set. nc==0 stays 0: no players in
     // gameplay means no streaming at all (the camera alone must not stream).
+    // Protocol 56: every other player's camera (setPeerCamHints); the single
+    // setPeerCamHint slot is the fallback when nothing set the list.
     const float DEDUPE_DIST_SQ = 100.0f * 100.0f;
-    const float* cams[2] = { s_localCamValid ? s_localCam : 0,
-                             s_peerCamValid  ? s_peerCam  : 0 };
-    for (unsigned int ci = 0; ci < 2 && nc < 4; ++ci) {
+    const float* cams[4] = { s_localCamValid ? s_localCam : 0, 0, 0, 0 };
+    unsigned int ncam = 1;
+    if (s_peerCamN > 0) {
+        for (unsigned int pi = 0; pi < s_peerCamN && ncam < 4; ++pi) cams[ncam++] = s_peerCams[pi];
+    } else {
+        cams[ncam++] = s_peerCamValid ? s_peerCam : 0;
+    }
+    for (unsigned int ci = 0; ci < ncam && nc < 4; ++ci) {
         if (!cams[ci]) continue;
         bool dup = false;
         for (unsigned int k = 0; k < nc && !dup; ++k) {

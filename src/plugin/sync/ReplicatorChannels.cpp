@@ -576,6 +576,7 @@ void Replicator::publishMoneyPool(const SyncContext& ctx) {
         pkt.ownerId = ownerId;
         pkt.ackSeq  = poolAcked_;
         pkt.money   = poolTotal_;
+        for (u32 i = 0; i < MAX_PLAYERS; ++i) pkt.ackSeqBy[i] = poolAckedBy_[i];
         net.queueMoney(pkt);
         if (changed) { // resends stay silent; the change is the signal
             char b[112];
@@ -626,7 +627,12 @@ void Replicator::applyMoneyPool(const SyncContext& ctx) {
         for (std::deque<InboundMoneyDelta>::iterator it = deltas.begin();
              it != deltas.end(); ++it) {
             const MoneyDeltaPacket& p = it->pkt;
-            if (p.seq <= poolAcked_) continue; // already folded (defensive)
+            // Protocol 56: each join has its own delta sequence. Id 0 can
+            // only be a join that has not had its WELCOME yet: the classic
+            // single join, slot 1 (the host never receives its own deltas).
+            const u32 who = (p.ownerId >= 1 && p.ownerId < MAX_PLAYERS) ? p.ownerId : 1u;
+            u32& acked = poolAckedBy_[who];
+            if (p.seq <= acked) continue; // already folded (defensive)
             if (poolTotal_ < 0) {              // no seed yet - adopt the wallet first
                 int cur = -1;
                 if (!engine::readPlayerWallet(gw, &cur) || cur < 0) return;
@@ -642,7 +648,8 @@ void Replicator::applyMoneyPool(const SyncContext& ctx) {
                 want = 0;
             }
             poolTotal_ = want;
-            poolAcked_ = p.seq;
+            acked = p.seq;
+            poolAcked_ = poolAckedBy_[1]; // the 2-player wire field
             moved = true;
             char b[144];
             _snprintf(b, sizeof(b) - 1, "[wallet] POOL FOLD seq=%u delta=%d t=%d",
@@ -670,6 +677,7 @@ void Replicator::applyMoneyPool(const SyncContext& ctx) {
         out.ownerId = ctx.localId;
         out.ackSeq  = poolAcked_;
         out.money   = poolTotal_;
+        for (u32 i = 0; i < MAX_PLAYERS; ++i) out.ackSeqBy[i] = poolAckedBy_[i];
         net.queueMoney(out);
         return;
     }
@@ -680,9 +688,12 @@ void Replicator::applyMoneyPool(const SyncContext& ctx) {
     if (totals.empty()) return;
     const MoneyPacket& p = totals.back().pkt;
     if (p.money < 0) return;
-    while (!poolPending_.empty() && poolPending_.front().seq <= p.ackSeq)
+    // Protocol 56: our own ack, by player id (== p.ackSeq for player 1).
+    const u32 myAck = (ctx.localId >= 1 && ctx.localId < MAX_PLAYERS)
+                    ? p.ackSeqBy[ctx.localId] : p.ackSeq;
+    while (!poolPending_.empty() && poolPending_.front().seq <= myAck)
         poolPending_.pop_front();
-    poolAcked_ = p.ackSeq;
+    poolAcked_ = myAck;
     int want = p.money;
     for (std::deque<PoolDelta>::iterator it = poolPending_.begin();
          it != poolPending_.end(); ++it)
@@ -768,7 +779,7 @@ void Replicator::applyFactions(const SyncContext& ctx) {
         const FactionPacket& p = it->pkt;
         if (p.sid[0] == '\0') continue;
         FacRow& fr = facRows_[std::string(p.sid)];
-        if (!sync::gateSeqAccept(fr.seqSeen, p.seq)) continue; // stale/dup row
+        if (!sync::gateSeqAcceptFrom(fr.seqSeen, fr.seqFrom, it->ownerId, p.seq)) continue; // stale/dup row
         fr.seqSeen = p.seq;
         float us = -999.0f, them = -999.0f;
         engine::readRelationBySid(gw, p.sid, &us, &them);
@@ -859,7 +870,7 @@ void Replicator::applyDoors(const SyncContext& ctx) {
         Key k; k.t = p.hand[0]; k.c = p.hand[1]; k.cs = p.hand[2];
         k.i = p.hand[3]; k.s = p.hand[4];
         DoorRow& dr = doorRows_[k];
-        if (!sync::gateSeqAccept(dr.seqSeen, p.seq)) continue; // stale/dup row
+        if (!sync::gateSeqAcceptFrom(dr.seqSeen, dr.seqFrom, it->ownerId, p.seq)) continue; // stale/dup row
         dr.seqSeen = p.seq;
         // Updating the baseline FIRST is the echo guard: the local change this
         // write causes must not be re-detected as ours next sample.
@@ -1085,6 +1096,40 @@ void Replicator::publishResearch(const SyncContext& ctx) {
     const unsigned int SID_CAP   = 48;
     static char sids[MAX_KNOWN * SID_CAP]; // main-thread only
     unsigned int n = engine::researchEnumKnown(gw, sids, SID_CAP, MAX_KNOWN);
+    if (!ctx.isHost) {
+        // Protocol 56, join half: report only what this join unlocked itself.
+        // The first sample is the baseline (the host's tree, from the shared
+        // save); a sid known since then that no host row has confirmed is a
+        // local unlock - the join's own squad ran the research bench - and goes
+        // to the host, which applies it and re-broadcasts it to every player.
+        // Known-set membership only grows, so a repeat is harmless.
+        if (n == 0) return; // store not up yet: do not baseline an empty tree
+        const bool seeding = !researchSeeded_;
+        researchSeeded_ = true;
+        for (unsigned int i = 0; i < n; ++i) {
+            const char* sid = sids + (size_t)i * SID_CAP;
+            ResearchRow& rr = researchRows_[std::string(sid)];
+            if (seeding) { rr.baseline = true; continue; }
+            if (rr.baseline || rr.applied) continue;
+            if (rr.lastSendMs != 0 && (now - rr.lastSendMs) < RESEND_MS) continue;
+            const bool first = !rr.sent;
+            rr.sent = true; rr.lastSendMs = now;
+            ResearchPacket pkt;
+            memset(&pkt, 0, sizeof(pkt));
+            pkt.type    = (u8)PKT_RESEARCH;
+            pkt.ownerId = ownerId;
+            pkt.seq     = researchSeqOut_++;
+            strncpy(pkt.sid, sid, sizeof(pkt.sid) - 1);
+            net.queueResearch(pkt);
+            if (first) {
+                char b[128];
+                _snprintf(b, sizeof(b) - 1, "[research] JOIN-UNLOCK SEND sid='%s' seq=%u",
+                          pkt.sid, pkt.seq);
+                b[sizeof(b) - 1] = '\0'; coop::logLine(b);
+            }
+        }
+        return;
+    }
     for (unsigned int i = 0; i < n; ++i) {
         const char* sid = sids + (size_t)i * SID_CAP;
         ResearchRow& rr = researchRows_[std::string(sid)];
@@ -1125,9 +1170,17 @@ void Replicator::applyResearch(const SyncContext& ctx) {
         sid[sizeof(sid) - 1] = '\0';
         if (!sid[0]) continue;
         ResearchRow& rr = researchRows_[std::string(sid)];
-        if (!sync::gateSeqAccept(rr.seqSeen, p.seq)) continue; // stale/dup row
-        rr.seqSeen = p.seq;
-        if (rr.applied) continue; // landed earlier; resends are no-ops
+        if (ctx.isHost) {
+            // Protocol 56: a join's own unlock. Each join runs its own seq
+            // counter, so the per-sid guard (one sender) does not apply; the
+            // known set is monotonic and startResearch is skipped once known,
+            // so a repeat is a no-op. Our publish then broadcasts the sid.
+            if (rr.applied) continue;
+        } else {
+            if (!sync::gateSeqAccept(rr.seqSeen, p.seq)) continue; // stale/dup row
+            rr.seqSeen = p.seq;
+            if (rr.applied) continue; // landed earlier; resends are no-ops
+        }
         int known = -1, can = -1;
         int rc = engine::researchQueryBySid(gw, sid, &known, &can);
         if (rc != 1) continue; // store/levers not up yet; the resend retries
@@ -1284,7 +1337,7 @@ void Replicator::applyDeeds(const SyncContext& ctx) {
         Key k; k.t = p.hand[0]; k.c = p.hand[1]; k.cs = p.hand[2];
         k.i = p.hand[3]; k.s = p.hand[4];
         DeedRow& dr = deedRows_[k];
-        if (!sync::gateSeqAccept(dr.seqSeen, p.seq)) continue; // stale/dup row
+        if (!sync::gateSeqAcceptFrom(dr.seqSeen, dr.seqFrom, it->ownerId, p.seq)) continue; // stale/dup row
         dr.seqSeen = p.seq;
         int want = p.owned ? 1 : 0;
         if (dr.applied && dr.knownOwned == want) continue; // converged; resend no-op
@@ -1386,7 +1439,7 @@ void Replicator::applyFixtures(const SyncContext& ctx) {
         Key k; k.t = p.hand[0]; k.c = p.hand[1]; k.cs = p.hand[2];
         k.i = p.hand[3]; k.s = p.hand[4];
         FixtureRow& fr = fixtureMap_[k];
-        if (!sync::gateSeqAccept(fr.seqSeen, p.seq)) continue; // stale/dup row
+        if (!sync::gateSeqAcceptFrom(fr.seqSeen, fr.seqFrom, it->ownerId, p.seq)) continue; // stale/dup row
         fr.seqSeen = p.seq;
         if (fr.resolved) continue; // identity is permanent; resends are no-ops
 
@@ -1754,7 +1807,10 @@ void Replicator::driveSampledChannels(const SyncContext& ctx) {
         // so a pairing that arrives this tick is usable by the very next row.
         { &Replicator::fixtureSync_,  0,                     &Replicator::publishFixtures,   &Replicator::applyFixtures,   false },
         { &Replicator::prodSync_,     0,                     &Replicator::publishProd,       &Replicator::applyProd,       true  },
-        { &Replicator::researchSync_, 0,                     &Replicator::publishResearch,   &Replicator::applyResearch,   true  },
+        // Protocol 56: research runs both ways. The host stays the authority
+        // (its rows are what joins apply), but a join's own unlock is reported
+        // up (publishResearch's join half) instead of being lost.
+        { &Replicator::researchSync_, 0,                     &Replicator::publishResearch,   &Replicator::applyResearch,   false },
         { &Replicator::deedSync_,     0,                     &Replicator::publishDeeds,      &Replicator::applyDeeds,      false }
     };
     const int n = (int)(sizeof(kCh) / sizeof(kCh[0]));
@@ -1956,7 +2012,7 @@ void Replicator::applyBuildDoors(const SyncContext& ctx) {
                 localHand = pit->second.localHand;
         }
         BdoorRow& row = bdoorRows_[std::make_pair(k, (int)p.doorIndex)];
-        if (!sync::gateSeqAccept(row.seqSeen, p.seq)) continue; // stale/dup row
+        if (!sync::gateSeqAcceptFrom(row.seqSeen, row.seqFrom, it->ownerId, p.seq)) continue; // stale/dup row
         row.seqSeen = p.seq;
         // Updating the baseline FIRST is the echo guard: the local change this
         // write causes must not be re-detected as ours next sample.
@@ -2274,29 +2330,32 @@ void Replicator::syncSpeed(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerId
         b[sizeof(b) - 1] = '\0'; coop::logLine(b);
     }
 
-    // Drain peer speed packets: the host keeps the join's latest REQUEST; the
+    // Drain peer speed packets: the host keeps each join's latest REQUEST; the
     // join applies the host's arbitrated SET. The reliable channel is ordered,
     // but the seq guard keeps a (theoretical) stale packet from rolling back.
+    // Protocol 56: one request and one seq guard PER PLAYER - a single slot let
+    // the last speaker overwrite the others and compared one player's seqs
+    // against another's.
     std::deque<InboundSpeed> got;
     in.drainSpeed(got);
     for (std::deque<InboundSpeed>::iterator it = got.begin(); it != got.end(); ++it) {
         const SpeedPacket& p = it->pkt;
-        if (p.seq != 0 && speedSeqSeen_ != 0 && (long)(p.seq - speedSeqSeen_) <= 0)
-            continue;
-        speedSeqSeen_ = p.seq;
+        if (!speedSeq_.accept(it->ownerId, p.seq)) continue;
         bool pkPaused = (p.flags & SPEED_PAUSED) != 0 || p.speed <= EPS;
         if (p.type == (u8)PKT_SPEED_REQ && isHost) {
             float req = pkPaused ? 0.0f : p.speed;
             bool  cmb = (p.flags & SPEED_IN_COMBAT) != 0;
-            if (speedPeerReq_ < 0.0f || fabs(req - speedPeerReq_) > EPS ||
-                cmb != speedPeerCombat_) {
+            const float prevReq = speedVotes_.get(it->ownerId);
+            if (prevReq < 0.0f || fabs(req - prevReq) > EPS ||
+                cmb != speedVotes_.getCombat(it->ownerId)) {
                 char b[112]; _snprintf(b, sizeof(b) - 1,
                     "[speed] REQ RECV owner=%u mult=%.2f paused=%d combat=%d",
                     (unsigned)it->ownerId, req, pkPaused ? 1 : 0, cmb ? 1 : 0);
                 b[sizeof(b) - 1] = '\0'; coop::logLine(b);
             }
-            speedPeerReq_    = req;
-            speedPeerCombat_ = cmb;
+            speedVotes_.set(it->ownerId, req, cmb);
+            speedPeerReq_    = speedVotes_.minReq();   // == that join's with one join
+            speedPeerCombat_ = speedVotes_.anyCombat();
         } else if (p.type == (u8)PKT_SPEED_SET && !isHost) {
             // QUIET apply: drives the sim to the arbitrated effective without
             // touching the UI buttons - they keep showing this player's VOTE.
@@ -2439,18 +2498,23 @@ void Replicator::syncTime(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerId,
         // join's, which is the same magnitude as the divergence the census park
         // and walk-converge bands spend the whole town correcting. A clock gap
         // is a position gap everywhere at once.
-        const TimePacket* jn = 0;
+        // Protocol 56: keep every join's latest report (per-player seq guard)
+        // and brake for the one furthest behind. Reports older than a few
+        // seconds are ignored so a player who went quiet cannot hold the brake.
+        // With one join this is exactly "that join's newest report".
+        bool fresh = false;
         for (std::deque<InboundTime>::iterator it = got.begin();
              it != got.end(); ++it) {
-            if (timeSeqSeen_ != 0 && (long)(it->pkt.seq - timeSeqSeen_) <= 0)
-                continue;
-            timeSeqSeen_ = it->pkt.seq;
-            jn = &it->pkt;
+            if (!timeSeq_.accept(it->ownerId, it->pkt.seq)) continue;
+            timeJoins_.set(it->ownerId, it->pkt.gameHours, now);
+            fresh = true;
         }
-        if (jn && timeBrake_) {
+        double joinH = -1.0;
+        const unsigned long REPORT_MAX_AGE_MS = 5000;
+        if (fresh && timeBrake_ && timeJoins_.slowest(now, REPORT_MAX_AGE_MS, &joinH)) {
             double localH = -1.0;
             if (engine::readGameClock(gw, &localH, 0) && localH >= 0.0) {
-                double lag = localH - jn->gameHours; // >0 = the join is BEHIND
+                double lag = localH - joinH; // >0 = the slowest join is BEHIND
                 // How much catch-up the join can still muster on its own,
                 // computed rather than reported: its slew caps at 2x and
                 // slewedEffective clamps the product at 5x, so the consensus
@@ -2488,7 +2552,7 @@ void Replicator::syncTime(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerId,
                     char b[176]; _snprintf(b, sizeof(b) - 1,
                         "[time] BRAKE lag=%.4fgh slew=%.2f head=%.2f eff=%.2f "
                         "local=%.5f join=%.5f",
-                        lag, timeSlew_, head, eff, localH, jn->gameHours);
+                        lag, timeSlew_, head, eff, localH, joinH);
                     b[sizeof(b) - 1] = '\0'; coop::logLine(b);
                 }
             }
@@ -2513,8 +2577,7 @@ void Replicator::syncTime(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerId,
     // next 1 Hz sample re-measures what the slew achieved.
     const TimePacket* newest = 0;
     for (std::deque<InboundTime>::iterator it = got.begin(); it != got.end(); ++it) {
-        if (timeSeqSeen_ != 0 && (long)(it->pkt.seq - timeSeqSeen_) <= 0) continue;
-        timeSeqSeen_ = it->pkt.seq;
+        if (!timeSeq_.accept(it->ownerId, it->pkt.seq)) continue;
         newest = &it->pkt;
     }
     if (!newest) return;

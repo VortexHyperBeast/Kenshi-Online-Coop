@@ -137,6 +137,11 @@ bool               g_hostFired    = false;// host already connected to the arriv
 bool               g_creating     = false;// CreateLobby call in flight
 bool               g_picker       = false;// in-panel friend picker is active
 unsigned long long g_pendingInvitee = 0;  // friend clicked before the lobby existed
+// Protocol 56: lobby size and the friends already hosted for (first one started
+// the session; the rest were added to its tunnel). Main thread only.
+int                g_maxMembers   = 2;
+unsigned long long g_hosted[coop::MAX_PLAYERS] = {0};
+int                g_hostedN      = 0;
 char               g_status[128]  = {0};
 
 // Cached friend list for the in-panel picker (our own copy - GetFriendPersonaName
@@ -218,6 +223,7 @@ void onLobbyCreated(LobbyCreated_t* r, bool ioFailure) {
     g_lobby     = r->m_ulSteamIDLobby;
     g_weAreHost = true;
     g_hostFired = false;
+    g_hostedN   = 0;
     char pv[16];
     _snprintf(pv, sizeof(pv) - 1, "%u", (unsigned)coop::PROTOCOL_VERSION);
     pv[sizeof(pv) - 1] = '\0';
@@ -250,6 +256,7 @@ void onGameLobbyJoinRequested(GameLobbyJoinRequested_t* r) {
     // connect happens in onLobbyEnter once membership + owner are known.
     g_weAreHost = false;
     g_hostFired = false;
+    g_hostedN   = 0;
     char b[96];
     _snprintf(b, sizeof(b) - 1, "join requested for lobby %llu - entering...",
               r->m_steamIDLobby);
@@ -409,8 +416,11 @@ namespace {
 void createLobbyIfNeeded() {
     if (g_lobby != 0 || g_creating) return;
     g_creating = true;
-    steamLog("creating friends-only 2-player lobby...");
-    SteamAPICall_t call = g_createLobby(g_mm, k_ELobbyTypeFriendsOnly, 2);
+    char b[80];
+    _snprintf(b, sizeof(b) - 1, "creating friends-only %d-player lobby...", g_maxMembers);
+    b[sizeof(b) - 1] = '\0';
+    steamLog(b);
+    SteamAPICall_t call = g_createLobby(g_mm, k_ELobbyTypeFriendsOnly, g_maxMembers);
     if (call == 0) {
         g_creating = false;
         steamLog("CreateLobby returned no call handle");
@@ -474,7 +484,7 @@ void tick() {
 
     // Refresh the picker's friend list every ~3s while it's open (online / in-game
     // status changes over time). Skip once the host has already connected.
-    if (g_picker && !g_hostFired) {
+    if (g_picker && (!g_hostFired || g_hostedN < g_maxMembers - 1)) {
         unsigned int now = GetTickCount();
         if (g_lastFriendRefresh == 0 || now - g_lastFriendRefresh >= 3000) {
             g_lastFriendRefresh = now;
@@ -482,37 +492,57 @@ void tick() {
         }
     }
 
-    // Host membership poll: once the invited friend enters the lobby, learn their
-    // SteamID and connect. (Avoids needing the LobbyChatUpdate callback.)
-    if (g_weAreHost && g_lobby != 0 && !g_hostFired && g_getNum) {
+    // Host membership poll: once an invited friend enters the lobby, learn their
+    // SteamID. The FIRST one starts the host session (connect callback); later
+    // ones (protocol 56, up to maxPlayers) join the running session's tunnel.
+    // (Avoids needing the LobbyChatUpdate callback.)
+    if (g_weAreHost && g_lobby != 0 && g_getNum && g_hostedN < g_maxMembers - 1) {
         int n = g_getNum(g_mm, g_lobby);
-        if (n >= 2) {
-            SteamId self = (SteamId)coop::steamp2p::selfId();
-            for (int i = 0; i < n; ++i) {
-                unsigned long long m = g_getMember(g_mm, g_lobby, i);
-                if (m != 0 && m != self) {
-                    g_hostFired = true;
-                    coop::steamp2p::accept(m);
-                    char b[96];
-                    _snprintf(b, sizeof(b) - 1, "friend %llu joined the lobby - hosting for them", m);
-                    b[sizeof(b) - 1] = '\0';
-                    steamLog(b);
-                    setStatus("Friend joined - hosting...");
-                    if (g_onConnect) g_onConnect(true, true, m);
-                    break;
-                }
+        SteamId self = (SteamId)coop::steamp2p::selfId();
+        for (int i = 0; i < n && g_hostedN < g_maxMembers - 1; ++i) {
+            unsigned long long m = g_getMember(g_mm, g_lobby, i);
+            if (m == 0 || m == self) continue;
+            bool known = false;
+            for (int k = 0; k < g_hostedN; ++k) if (g_hosted[k] == m) { known = true; break; }
+            if (known) continue;
+            g_hosted[g_hostedN++] = m;
+            coop::steamp2p::accept(m);
+            char b[112];
+            if (!g_hostFired) {
+                g_hostFired = true;
+                _snprintf(b, sizeof(b) - 1, "friend %llu joined the lobby - hosting for them", m);
+                b[sizeof(b) - 1] = '\0';
+                steamLog(b);
+                setStatus("Friend joined - hosting...");
+                if (g_onConnect) g_onConnect(true, true, m);
+                break; // the connect restarts networking; add others next tick
             }
+            coop::steamp2p::addPeer(m);
+            _snprintf(b, sizeof(b) - 1, "friend %llu joined the lobby - added to the session (%d/%d)",
+                      m, g_hostedN + 1, g_maxMembers);
+            b[sizeof(b) - 1] = '\0';
+            steamLog(b);
+            _snprintf(b, sizeof(b) - 1, "Friend joined - %d/%d players", g_hostedN + 1, g_maxMembers);
+            b[sizeof(b) - 1] = '\0';
+            setStatus(b);
         }
     }
 }
 
 const char* status() { return g_status; }
 
+void setMaxMembers(int n) {
+    if (n < 2) n = 2;
+    if (n > (int)coop::MAX_PLAYERS) n = (int)coop::MAX_PLAYERS;
+    g_maxMembers = n;
+}
+
 void reset() {
     if (g_ready && g_lobby != 0 && g_leaveLobby) g_leaveLobby(g_mm, g_lobby);
     g_lobby     = 0;
     g_weAreHost = false;
     g_hostFired = false;
+    g_hostedN   = 0;
     g_creating  = false;
     g_picker    = false;
     g_pendingInvitee = 0;
